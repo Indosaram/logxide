@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`StreamHandler` and `LoggerAdapter` are subscriptable again.** cpython's
+  `Lib/logging/__init__.py` gives both classes
+  `__class_getitem__ = classmethod(GenericAlias)`; logxide's replacements did
+  not, so `logging.LoggerAdapter[...]` raised
+  `TypeError: type 'LoggerAdapter' is not subscriptable` once
+  `sys.modules["logging"]` had been swapped. websockets >= 17.0 evaluates
+  `logging.LoggerAdapter[Any]` at import time (16.0 kept it behind
+  `TYPE_CHECKING`), so importing websockets — or anything that imports it,
+  such as Sanic — failed outright. `Logger` is left alone: stdlib's `Logger`
+  is not subscriptable either.
+
 ## [0.2.2] - 2026-07-14
 
 ### Performance
