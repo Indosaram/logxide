@@ -13,6 +13,7 @@ import string
 import sys
 import time
 import traceback
+from types import GenericAlias
 from typing import Literal
 
 NOTSET = 0
@@ -251,6 +252,11 @@ def getLevelName(level):
 
 
 class StreamHandler(Handler):
+    # Mirrors cpython Lib/logging/__init__.py, which makes StreamHandler
+    # generic. Without it `logging.StreamHandler[...]` raises TypeError once
+    # logxide has replaced sys.modules["logging"].
+    __class_getitem__ = classmethod(GenericAlias)
+
     def __init__(self, stream=None):
         super().__init__()
         if stream is None:
@@ -468,6 +474,11 @@ class LoggerAdapter:
     """An adapter for loggers which makes it easier to specify contextual
     information in logging output.
     """
+
+    # Mirrors cpython Lib/logging/__init__.py, which makes LoggerAdapter
+    # generic. websockets >= 17.0 evaluates `logging.LoggerAdapter[Any]` at
+    # import time, so without this the import fails under logxide.
+    __class_getitem__ = classmethod(GenericAlias)
 
     def __init__(self, logger, extra=None, merge_extra=False):
         self.logger = logger

@@ -7,31 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-09-05
-
-### Added
-- **Pre-import stdlib log capture and interception helper (`logxide.interceptor`).** Safely captures and forwards logs emitted before LogXide initialization.
-- **Full numeric and custom log level routing.** Native core preserves integer log levels across Python and Rust boundaries, honoring `propagate` and `disable` inclusive thresholds.
-- **Bounded HTTP and OTLP transports.** Transport queues enforce bounded size and timeouts, failing closed on transform/serialization errors with accurate delivery accounting and zero payload leaks.
-- **Executable documentation test suite.** Root documentation and README code examples are continuously validated via dedicated test suites.
-
 ### Fixed
-- **Native error preservation and crash prevention.** Malformed message formatting and date strings no longer abort the process; log rotation rename failures preserve existing log bytes.
-- **Python stdlib `logging` compatibility.**
-  - `logging.FileHandler` delayed initialization (`delay=True`) and custom encodings (e.g., `utf-16`) are properly wrapped and preserved.
-  - `FastLoggerWrapper.exception()` forwards `stack_info=True` and `exc_info` without losing traceback frames.
-  - `logging.removeHandler()` mirrors into native dispatch; `uninstall()` cleanly restores original module state.
-  - Formatters support `%`, `{`, and `$` styles with precise percent precision conversion and escaped `%` handling.
-  - Timed rotation configurations and gzip compression work reliably.
-- **Benchmark integrity and accounting.**
-  - Benchmark orchestrators exit with non-zero status on worker crashes or sink mismatches instead of masking errors.
-  - Async benchmark accounting enforces drain and delivery verification.
-- **Test determinism.** Eliminated timing luck and sleep-based polling in async test suites.
+- **`StreamHandler` and `LoggerAdapter` are subscriptable again.** cpython's
+  `Lib/logging/__init__.py` gives both classes
+  `__class_getitem__ = classmethod(GenericAlias)`; logxide's replacements did
+  not, so `logging.LoggerAdapter[...]` raised
+  `TypeError: type 'LoggerAdapter' is not subscriptable` once
+  `sys.modules["logging"]` had been swapped. websockets >= 17.0 evaluates
+  `logging.LoggerAdapter[Any]` at import time (16.0 kept it behind
+  `TYPE_CHECKING`), so importing websockets — or anything that imports it,
+  such as Sanic — failed outright. `Logger` is left alone: stdlib's `Logger`
+  is not subscriptable either.
 
-### Documentation & Packaging
-- Corrected masking recipes, security policies, and removed unverified claims.
-- Updated CI matrix to cover supported Linux Python interpreters and Docker benchmark entry points.
-- Reconciled Ruff 0.12.3 and Pyright tooling configurations.
+## [0.3.0] - 2026-09-05
+  `__class_getitem__ = classmethod(GenericAlias)`; logxide's replacements did
+  not, so `logging.LoggerAdapter[...]` raised
+  `TypeError: type 'LoggerAdapter' is not subscriptable` once
+  `sys.modules["logging"]` had been swapped. websockets >= 17.0 evaluates
+  `logging.LoggerAdapter[Any]` at import time (16.0 kept it behind
+  `TYPE_CHECKING`), so importing websockets — or anything that imports it,
+  such as Sanic — failed outright. `Logger` is left alone: stdlib's `Logger`
+  is not subscriptable either.
+>>>>>>> e18fb0f (fix(compat): restore __class_getitem__ on StreamHandler and LoggerAdapter)
 
 ## [0.2.2] - 2026-07-14
 
