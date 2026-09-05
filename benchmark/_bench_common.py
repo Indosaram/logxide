@@ -319,8 +319,18 @@ def run_worker(
             r.error = (proc.stderr or "worker failed").strip()[-500:]
         else:
             r.error = "no RESULT_JSON emitted; stderr=" + (proc.stderr or "")[-300:]
-        return result if result else r
+        return r
 
+    if proc.returncode != 0:
+        # A worker that emitted RESULT_JSON but exited nonzero is not
+        # trustworthy: reject it even if the payload claims success or skip.
+        result.ok = False
+        result.skipped = False
+        rc_note = f"worker exited with code {proc.returncode}"
+        result.error = f"{result.error}; {rc_note}" if result.error else rc_note
+        tail = (proc.stderr or "").strip()[-200:]
+        if tail:
+            result.error += f": {tail}"
     return result
 
 

@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -77,8 +78,12 @@ def _worker(library: str, n: int) -> int:
         confirmed = wait_until_count(lambda: count_lines(log_file), n)
         total = time.perf_counter() - t0
 
-    print(f'RESULT_JSON:{{"confirmed": {confirmed}, "total_s": {total}}}')
-    return 0
+    payload = {"confirmed": confirmed, "total_s": total, "expected": n}
+    if confirmed != n:
+        payload["failed"] = True
+        payload["reason"] = f"sink mismatch: confirmed {confirmed} of {n}"
+    print(f"RESULT_JSON:{json.dumps(payload)}")
+    return 1 if confirmed != n else 0
 
 
 def _run(library: str, n: int, timeout: float):
@@ -94,10 +99,22 @@ def _run(library: str, n: int, timeout: float):
         timeout=timeout,
         env=env,
     )
+    payload = None
     for line in proc.stdout.splitlines():
         if line.startswith("RESULT_JSON:"):
-            return json.loads(line[len("RESULT_JSON:") :])
-    raise RuntimeError(proc.stderr[-400:] or "worker failed")
+            payload = json.loads(line[len("RESULT_JSON:") :])
+            break
+    if payload is None:
+        raise RuntimeError(proc.stderr[-400:] or "worker failed")
+    if proc.returncode != 0:
+        # Reject nonzero worker exits even when RESULT_JSON was emitted.
+        tail = (proc.stderr or "").strip()[-200:]
+        note = f"worker exited with code {proc.returncode}" + (
+            f": {tail}" if tail else ""
+        )
+        reason = payload.get("reason")
+        raise RuntimeError(f"{note}" + (f"; reason: {reason}" if reason else ""))
+    return payload
 
 
 def main() -> int:
@@ -114,21 +131,36 @@ def main() -> int:
     print("=== Sustained-throughput benchmark (subprocess-isolated) ===")
     print(f"iterations={args.iterations:,}  metric=durable (sink-confirmed/time)\n")
     out = {}
+    failures = 0
     for library in ("stdlib", "logxide"):
-        r = _run(library, args.iterations, args.timeout)
-        verify = "OK" if r["confirmed"] == args.iterations else "MISMATCH"
+        try:
+            r = _run(library, args.iterations, args.timeout)
+        except RuntimeError as e:
+            print(f"{library:<10} FAILED ({str(e).splitlines()[0][:60]})")
+            failures += 1
+            continue
+        if r.get("failed") or r.get("confirmed") != args.iterations:
+            reason = r.get("reason") or (
+                f"sink mismatch: confirmed {r.get('confirmed')} of {args.iterations}"
+            )
+            print(f"{library:<10} FAILED ({reason.splitlines()[0][:60]})")
+            failures += 1
+            continue
         durable = r["confirmed"] / r["total_s"] if r["total_s"] else 0
         out[library] = durable
         print(
             f"{library:<10} durable={durable:>12,.0f} rec/s  "
-            f"sink={r['confirmed']}/{args.iterations} [{verify}]  "
+            f"sink={r['confirmed']}/{args.iterations} [OK]  "
             f"total={r['total_s']:.4f}s"
         )
-    if out.get("stdlib"):
+    if out.get("stdlib") and out.get("logxide"):
         print(
             f"\nLogXide durable throughput vs stdlib: {out['logxide'] / out['stdlib']:.2f}x"
         )
     print("\nNumbers are machine-specific; see benchmark/README.md.")
+    if failures:
+        print(f"FAILED: {failures} worker run(s) failed or did not verify their sink.")
+        return 1
     return 0
 
 

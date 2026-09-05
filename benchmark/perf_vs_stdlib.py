@@ -80,8 +80,12 @@ def _worker(library: str, scenario: str, n: int) -> int:
     flush()
     confirmed = wait_until_count(confirm, n)
     total = time.perf_counter() - t_start
-    print(f"RESULT_JSON:{json.dumps({'confirmed': confirmed, 'total_s': total})}")
-    return 0
+    payload = {"confirmed": confirmed, "total_s": total, "expected": n}
+    if confirmed != n:
+        payload["failed"] = True
+        payload["reason"] = f"sink mismatch: confirmed {confirmed} of {n}"
+    print(f"RESULT_JSON:{json.dumps(payload)}")
+    return 1 if confirmed != n else 0
 
 
 def _run(library: str, scenario: str, n: int, timeout: float) -> dict:
@@ -104,10 +108,22 @@ def _run(library: str, scenario: str, n: int, timeout: float) -> dict:
         timeout=timeout,
         env=env,
     )
+    payload = None
     for line in proc.stdout.splitlines():
         if line.startswith("RESULT_JSON:"):
-            return json.loads(line[len("RESULT_JSON:") :])
-    raise RuntimeError(proc.stderr[-400:] or "worker failed")
+            payload = json.loads(line[len("RESULT_JSON:") :])
+            break
+    if payload is None:
+        raise RuntimeError(proc.stderr[-400:] or "worker failed")
+    if proc.returncode != 0:
+        # Reject nonzero worker exits even when RESULT_JSON was emitted.
+        tail = (proc.stderr or "").strip()[-200:]
+        note = f"worker exited with code {proc.returncode}" + (
+            f": {tail}" if tail else ""
+        )
+        reason = payload.get("reason")
+        raise RuntimeError(f"{note}" + (f"; reason: {reason}" if reason else ""))
+    return payload
 
 
 def main() -> int:
@@ -129,16 +145,33 @@ def main() -> int:
     )
     print("-" * 66)
     results = {}
+    failures = 0
     for scenario in SCENARIOS:
-        lx_r = _run("logxide", scenario, n, args.timeout)
-        std_r = _run("stdlib", scenario, n, args.timeout)
+        try:
+            lx_r = _run("logxide", scenario, n, args.timeout)
+            std_r = _run("stdlib", scenario, n, args.timeout)
+        except RuntimeError as e:
+            print(f"{scenario:<14} FAILED ({str(e).splitlines()[0][:60]})")
+            failures += 1
+            continue
+        problems = []
+        for tag, r in (("logxide", lx_r), ("stdlib", std_r)):
+            if r.get("failed"):
+                problems.append(
+                    f"{tag}: {(r.get('reason') or 'failed').splitlines()[0]}"
+                )
+            elif r.get("confirmed") != n:
+                problems.append(
+                    f"{tag}: sink mismatch confirmed {r.get('confirmed')} of {n}"
+                )
+        if problems:
+            print(f"{scenario:<14} FAILED ({'; '.join(problems)[:60]})")
+            failures += 1
+            continue
         lx_ops = lx_r["confirmed"] / lx_r["total_s"]
         std_ops = std_r["confirmed"] / std_r["total_s"]
-        verify = (
-            "OK" if lx_r["confirmed"] == n and std_r["confirmed"] == n else "MISMATCH"
-        )
         print(
-            f"{scenario:<14}{lx_ops:>16,.0f}{std_ops:>16,.0f}{lx_ops / std_ops:>9.2f}x{verify:>10}"
+            f"{scenario:<14}{lx_ops:>16,.0f}{std_ops:>16,.0f}{lx_ops / std_ops:>9.2f}x{'OK':>10}"
         )
         results[scenario] = {
             "logxide_durable_rec_per_sec": lx_ops,
@@ -155,6 +188,11 @@ def main() -> int:
     out_file.write_text(json.dumps(results, indent=2))
     print(f"\nResults: {out_file}")
     print("Numbers are machine-specific; see benchmark/README.md.")
+    if failures:
+        print(
+            f"\nFAILED: {failures} scenario(s) failed verification; results withheld."
+        )
+        return 1
     return 0
 
 

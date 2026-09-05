@@ -201,7 +201,11 @@ def _timed_gcoff(result, call, n, warmup, flush, counter, expected, reset=None) 
     result.latency = LatencyStats.from_samples(lat)
     result.sink_expected = expected
     result.sink_confirmed = confirmed
-    result.ok = True
+    if confirmed != expected:
+        result.ok = False
+        result.error = f"sink mismatch: confirmed {confirmed} of {expected}"
+    else:
+        result.ok = True
 
 
 def _run_threaded(result, lx, n, threads, runs) -> None:
@@ -243,7 +247,11 @@ def _run_threaded(result, lx, n, threads, runs) -> None:
     result.sink_expected = total
     result.sink_confirmed = confirmed
     result.metrics = {"threads": threads}
-    result.ok = True
+    if confirmed != total:
+        result.ok = False
+        result.error = f"sink mismatch: confirmed {confirmed} of {total}"
+    else:
+        result.ok = True
 
 
 # ========================================================================== #
@@ -277,6 +285,23 @@ def orchestrator_main(args: argparse.Namespace) -> int:
 
     _print_table(results)
     _save(results, args)
+    failures = [
+        r
+        for r in results
+        if not r.skipped and (not r.ok or r.sink_confirmed != r.sink_expected)
+    ]
+    if failures:
+        print(
+            f"\nFAILED: {len(failures)} scenario(s) invalid "
+            "(worker error or sink mismatch)."
+        )
+        for r in failures:
+            first = (r.error or "invalid result").splitlines()[0]
+            print(
+                f"  FAILED {SCENARIO_LABELS.get(r.scenario, r.scenario):<26} "
+                f"{first[:60]}"
+            )
+        return 1
     print("\nNumbers are machine-specific; see benchmark/README.md.")
     return 0
 

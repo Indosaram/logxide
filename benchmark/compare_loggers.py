@@ -37,12 +37,21 @@ def _worker(library: str, scenario: str, n: int) -> int:
     try:
         confirmed, total = _measure(library, scenario, n)
     except ImportError as e:
+        # Missing optional dependency: the only legitimate skip.
         print(f"RESULT_JSON:{json.dumps({'skipped': True, 'reason': str(e)})}")
         return 0
-    print(
-        f"RESULT_JSON:{json.dumps({'confirmed': confirmed, 'total_s': total, 'expected': n})}"
-    )
-    return 0
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        reason = f"{type(e).__name__}: {e}\n{traceback.format_exc()[-500:]}"
+        print(f"RESULT_JSON:{json.dumps({'failed': True, 'reason': reason})}")
+        return 1
+    payload = {"confirmed": confirmed, "total_s": total, "expected": n}
+    if confirmed != n:
+        payload["failed"] = True
+        payload["reason"] = f"sink mismatch: confirmed {confirmed} of {n}"
+    print(f"RESULT_JSON:{json.dumps(payload)}")
+    return 1 if confirmed != n else 0
 
 
 def _measure(library: str, scenario: str, n: int):
@@ -128,7 +137,7 @@ def _measure(library: str, scenario: str, n: int):
             stream.close()
         return confirmed, total
 
-    raise ImportError(f"unknown library {library}")
+    raise RuntimeError(f"unknown library {library}")
 
 
 def _stdlike_call(logger, scenario):
@@ -176,10 +185,33 @@ def _run(library: str, scenario: str, n: int, timeout: float) -> dict:
         timeout=timeout,
         env=env,
     )
+    payload = None
     for line in proc.stdout.splitlines():
         if line.startswith("RESULT_JSON:"):
-            return json.loads(line[len("RESULT_JSON:") :])
-    return {"skipped": True, "reason": (proc.stderr[-200:] or "worker failed")}
+            payload = json.loads(line[len("RESULT_JSON:") :])
+            break
+    if payload is None:
+        payload = {}
+    if proc.returncode != 0:
+        # Runtime worker failures are failures, never optional-dependency skips.
+        tail = (proc.stderr or "").strip()[-200:]
+        note = f"worker exited with code {proc.returncode}" + (
+            f": {tail}" if tail else ""
+        )
+        payload.pop("skipped", None)
+        payload["failed"] = True
+        existing = payload.get("reason")
+        payload["reason"] = f"{existing}; {note}" if existing else note
+        return payload
+    if payload.get("skipped"):
+        return payload
+    if "confirmed" not in payload:
+        payload["failed"] = True
+        stderr = (proc.stderr or "").strip()[-200:]
+        payload["reason"] = "worker emitted no verifiable result" + (
+            f"; stderr={stderr}" if stderr else ""
+        )
+    return payload
 
 
 def main() -> int:
@@ -197,6 +229,7 @@ def main() -> int:
     print("logxide vs stdlib vs picologging vs structlog (file I/O, sink-verified)")
     print(f"iterations={args.iterations:,}  metric=durable rec/s\n")
     all_results = {}
+    failures = 0
     for scenario in SCENARIOS:
         print(f"=== {scenario.upper()} ===")
         print(f"{'Library':<14}{'durable rec/s':>16}{'sink':>16}{'verify':>10}")
@@ -207,10 +240,22 @@ def main() -> int:
             if r.get("skipped"):
                 print(f"{library:<14}{'SKIPPED':>16}  ({r.get('reason', '')[:30]})")
                 continue
+            mismatch = r.get("confirmed") != r.get("expected")
+            if r.get("failed") or "confirmed" not in r or mismatch:
+                reason = (
+                    r.get("reason")
+                    or (
+                        f"sink mismatch: confirmed {r.get('confirmed')} of {r.get('expected')}"
+                        if mismatch
+                        else "invalid result"
+                    )
+                ).splitlines()[0]
+                print(f"{library:<14}{'FAILED':>16}  ({reason[:40]})")
+                failures += 1
+                continue
             durable = r["confirmed"] / r["total_s"] if r["total_s"] else 0
-            verify = "OK" if r["confirmed"] == r["expected"] else "MISMATCH"
             sink = f"{r['confirmed']}/{r['expected']}"
-            print(f"{library:<14}{durable:>16,.0f}{sink:>16}{verify:>10}")
+            print(f"{library:<14}{durable:>16,.0f}{sink:>16}{'OK':>10}")
             all_results[scenario][library] = {
                 "durable_rec_per_sec": durable,
                 "confirmed": r["confirmed"],
@@ -226,6 +271,11 @@ def main() -> int:
         json.dump({"iterations": args.iterations, "results": all_results}, f, indent=2)
     print(f"Results saved to {path}")
     print("Numbers are machine-specific; see benchmark/README.md.")
+    if failures:
+        print(
+            f"\nFAILED: {failures} worker run(s) failed or did not verify their sink."
+        )
+        return 1
     return 0
 
 

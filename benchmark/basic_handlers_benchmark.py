@@ -131,7 +131,42 @@ class _SkipScenario(Exception):
 def _finish_sync(result: ScenarioResult, expected: int, confirmed: int) -> None:
     result.sink_expected = expected
     result.sink_confirmed = confirmed
-    result.ok = True
+    if confirmed != expected:
+        # A lossless sync sink that retained fewer (or more) records than the
+        # producer emitted invalidates the run; keep the diagnostic counts.
+        result.ok = False
+        result.error = f"sink mismatch: confirmed {confirmed} of {expected}"
+    else:
+        result.ok = True
+
+
+def _async_accounting_failure(metrics: dict, overflow: str) -> str:
+    """Return "" when async delivery accounting is acceptable, else the reason.
+
+    Policy: after flush+drain the identity
+    ``emitted == sink_acknowledged + queue_dropped + delivery_failed`` must
+    hold with nothing left in flight; delivery failures always invalidate;
+    queue drops invalidate under the "block" policy and are tolerated only
+    under the "drop_newest" policy that documents intentional drops (and
+    then only when fully accounted by the identity above).
+    """
+    emitted = metrics.get("emitted", 0)
+    ack = metrics.get("sink_acknowledged", 0)
+    dropped = metrics.get("queue_dropped", 0)
+    failed = metrics.get("delivery_failed", 0)
+    in_flight = metrics.get("in_flight", 0)
+    if emitted != ack + dropped + failed:
+        return (
+            f"async accounting identity violated: emitted {emitted} != "
+            f"ack {ack} + dropped {dropped} + failed {failed}"
+        )
+    if in_flight != 0:
+        return f"async queue not drained: in_flight {in_flight} after flush"
+    if failed:
+        return f"unexpected delivery failures: delivery_failed {failed}"
+    if overflow == "block" and dropped:
+        return f"block overflow dropped records: queue_dropped {dropped}"
+    return ""
 
 
 # --- logxide ------------------------------------------------------------- #
@@ -297,9 +332,14 @@ def _run_logxide_async(
         == metrics["sink_acknowledged"]
         + metrics["queue_dropped"]
         + metrics["delivery_failed"]
-    ) and metrics["in_flight"] == 0
+    )
     result.metrics["identity_ok"] = identity_ok
-    result.ok = True
+    failure = _async_accounting_failure(metrics, overflow)
+    if failure:
+        result.ok = False
+        result.error = failure
+    else:
+        result.ok = True
     with contextlib.suppress(Exception):  # noqa: BLE001
         handler.shutdown()
     srv.shutdown()
@@ -620,10 +660,19 @@ def orchestrator_main(args: argparse.Namespace) -> int:
 
     all_results: list[ScenarioResult] = []
 
+    requested = [s.strip() for s in (args.scenarios or "").split(",") if s.strip()]
+    sync_scenarios = [s for s in SYNC_SCENARIOS if not requested or s in requested]
+    async_scenarios = [s for s in ASYNC_SCENARIOS if not requested or s in requested]
+    libraries = (
+        [lib.strip() for lib in args.libraries.split(",") if lib.strip()]
+        if args.libraries
+        else LIBRARIES
+    )
+
     # --- sync scenarios for every library --- #
-    for scenario in SYNC_SCENARIOS:
+    for scenario in sync_scenarios:
         print(f"\n### SYNC scenario: {scenario}")
-        for library in LIBRARIES:
+        for library in libraries:
             r = run_worker(
                 THIS,
                 library,
@@ -636,7 +685,7 @@ def orchestrator_main(args: argparse.Namespace) -> int:
             _print_run_line(r)
 
     # --- async scenarios (logxide only) --- #
-    for scenario in ASYNC_SCENARIOS:
+    for scenario in async_scenarios:
         print(f"\n### ASYNC scenario: {scenario} (logxide)")
         r = run_worker(
             THIS,
@@ -654,6 +703,25 @@ def orchestrator_main(args: argparse.Namespace) -> int:
     _print_async_accounting(all_results)
 
     _save(all_results, args)
+    failures = [
+        r
+        for r in all_results
+        if not r.skipped
+        and (not r.ok or (not r.is_async and r.sink_confirmed != r.sink_expected))
+    ]
+    if failures:
+        print(
+            f"\nFAILED: {len(failures)} result(s) invalid "
+            "(sink mismatch, async accounting violation, or worker error); "
+            "skipped optional libraries do not count."
+        )
+        for r in failures:
+            first = (r.error or "invalid result").splitlines()[0]
+            print(
+                f"  FAILED {LABELS.get(r.library, r.library):<15} "
+                f"{r.scenario:<12} {first[:60]}"
+            )
+        return 1
     print("\nDone. Numbers are machine-specific; see benchmark/README.md.")
     return 0
 
@@ -773,8 +841,15 @@ def _save(results: list[ScenarioResult], args: argparse.Namespace) -> None:
     for r in results:
         d = json.loads(r.to_json())
         out["results"].append(d)
-    fname = f"basic_handlers_benchmark_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    path = os.path.join(os.path.dirname(THIS), fname)
+    output = getattr(args, "output", "")
+    if output:
+        path = output
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    else:
+        fname = (
+            f"basic_handlers_benchmark_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        )
+        path = os.path.join(os.path.dirname(THIS), fname)
     with open(path, "w") as f:
         json.dump(out, f, indent=2)
     print(f"\nResults saved to: {path}")
@@ -797,6 +872,22 @@ def main() -> int:
         default=300.0,
         help="per-subprocess timeout in seconds",
     )
+    parser.add_argument(
+        "--scenarios",
+        default="",
+        help="comma-separated subset of scenarios (default: all)",
+    )
+    parser.add_argument(
+        "--libraries",
+        default="",
+        help="comma-separated subset of libraries (default: all); unknown "
+        "names fail their worker result instead of being skipped",
+    )
+    parser.add_argument(
+        "--output",
+        default="",
+        help="explicit output JSON path (default: auto-named next to this script)",
+    )
     # worker plumbing
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--library", default="", help=argparse.SUPPRESS)
@@ -805,6 +896,11 @@ def main() -> int:
 
     if args.worker:
         return worker_main(args)
+
+    requested = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    unknown = [s for s in requested if s not in SYNC_SCENARIOS + ASYNC_SCENARIOS]
+    if unknown:
+        parser.error(f"unknown scenario(s): {', '.join(unknown)}")
     return orchestrator_main(args)
 
 
