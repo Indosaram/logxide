@@ -139,6 +139,8 @@ from .handlers import (
 from .handlers import (
     StreamHandler as StreamHandler,
 )
+from .handlers import TimedRotatingFileHandler as TimedRotatingFileHandler
+from .interceptor import intercept_stdlib as intercept_stdlib
 
 # Rust handlers (direct access)
 RustFileHandler = _logxide_ext.FileHandler

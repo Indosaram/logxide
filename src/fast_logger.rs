@@ -4,16 +4,27 @@
 //! high-performance scenarios where traditional mutex-based loggers
 //! become a bottleneck.
 
-use crate::core::LogLevel;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+
+/// Global disable level threshold (inclusive: messages <= disable_level are dropped).
+/// A value of 0 means disable is inactive / reset.
+pub static GLOBAL_DISABLE_LEVEL: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_global_disable(level: i64) {
+    GLOBAL_DISABLE_LEVEL.store(level, Ordering::Relaxed);
+}
+
+pub fn get_global_disable() -> i64 {
+    GLOBAL_DISABLE_LEVEL.load(Ordering::Relaxed)
+}
 
 /// Fast logger using atomic operations for lock-free level checking
 #[derive(Debug)]
 pub struct FastLogger {
     pub name: Arc<str>,
-    level: AtomicU32,
-    pub(crate) effective_level: AtomicU32,
+    level: AtomicI64,
+    pub(crate) effective_level: AtomicI64,
     disabled: AtomicBool,
     #[allow(dead_code)]
     propagate: AtomicBool,
@@ -23,29 +34,35 @@ impl FastLogger {
     pub fn new(name: &str) -> Self {
         Self {
             name: Arc::from(name),
-            level: AtomicU32::new(LogLevel::NotSet as u32),
-            effective_level: AtomicU32::new(LogLevel::Warning as u32), // Default
+            level: AtomicI64::new(0),            // NOTSET
+            effective_level: AtomicI64::new(30), // Default WARNING
             disabled: AtomicBool::new(false),
             propagate: AtomicBool::new(true),
         }
     }
 
     #[inline(always)]
-    pub fn is_enabled_for(&self, level: LogLevel) -> bool {
-        !self.disabled.load(Ordering::Relaxed)
-            && level as u32 >= self.effective_level.load(Ordering::Relaxed)
+    pub fn is_enabled_for(&self, level: i64) -> bool {
+        if self.disabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let disable_level = GLOBAL_DISABLE_LEVEL.load(Ordering::Relaxed);
+        if level <= disable_level {
+            return false;
+        }
+        level >= self.effective_level.load(Ordering::Relaxed)
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u32, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
         self.update_effective_level();
     }
 
-    pub fn get_level(&self) -> LogLevel {
-        LogLevel::from_usize(self.level.load(Ordering::Relaxed) as usize)
+    pub fn get_level(&self) -> i64 {
+        self.level.load(Ordering::Relaxed)
     }
 
-    pub fn get_effective_level(&self) -> u32 {
+    pub fn get_effective_level(&self) -> i64 {
         self.effective_level.load(Ordering::Relaxed)
     }
 
@@ -61,10 +78,7 @@ impl FastLogger {
 
     fn update_effective_level(&self) {
         let level = self.level.load(Ordering::Relaxed);
-        // Only update effective_level when an explicit level is set.
-        // For NOTSET, leave effective_level unchanged — it will be
-        // resolved correctly by propagate_effective_levels().
-        if level != LogLevel::NotSet as u32 {
+        if level != 0 {
             self.effective_level.store(level, Ordering::Relaxed);
         }
     }
@@ -82,7 +96,7 @@ pub struct FastLoggerManager {
 impl FastLoggerManager {
     pub fn new() -> Self {
         let root = Arc::new(FastLogger::new("root"));
-        root.set_level(LogLevel::Warning);
+        root.set_level(30);
 
         Self {
             loggers: DashMap::new(),
@@ -131,11 +145,7 @@ impl FastLoggerManager {
     pub fn propagate_effective_levels(&self) {
         // Update root's effective level first
         let root_level = self.root_logger.level.load(Ordering::Relaxed);
-        let root_effective = if root_level == LogLevel::NotSet as u32 {
-            LogLevel::Warning as u32
-        } else {
-            root_level
-        };
+        let root_effective = if root_level == 0 { 30 } else { root_level };
         self.root_logger
             .effective_level
             .store(root_effective, Ordering::Relaxed);
@@ -144,7 +154,7 @@ impl FastLoggerManager {
         for entry in self.loggers.iter() {
             let logger = entry.value();
             let own_level = logger.level.load(Ordering::Relaxed);
-            let effective = if own_level != LogLevel::NotSet as u32 {
+            let effective = if own_level != 0 {
                 own_level
             } else {
                 self.resolve_parent_effective_level(entry.key())
@@ -154,25 +164,20 @@ impl FastLoggerManager {
     }
 
     /// Walk up the parent chain to find the nearest ancestor with a non-NOTSET level.
-    fn resolve_parent_effective_level(&self, name: &str) -> u32 {
+    fn resolve_parent_effective_level(&self, name: &str) -> i64 {
         let mut current: &str = name;
         while let Some(dot_idx) = current.rfind('.') {
             current = &current[..dot_idx];
             if let Some(parent) = self.loggers.get(current) {
                 let parent_level = parent.level.load(Ordering::Relaxed);
-                if parent_level != LogLevel::NotSet as u32 {
+                if parent_level != 0 {
                     return parent_level;
                 }
                 // Parent is also NOTSET, keep walking up
             }
         }
         // Reached root
-        let root_level = self.root_logger.level.load(Ordering::Relaxed);
-        if root_level != LogLevel::NotSet as u32 {
-            root_level
-        } else {
-            LogLevel::Warning as u32
-        }
+        self.root_logger.effective_level.load(Ordering::Relaxed)
     }
 }
 

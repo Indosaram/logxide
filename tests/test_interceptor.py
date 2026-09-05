@@ -5,6 +5,26 @@ from logxide import logging as lx_logging
 from logxide.logger_wrapper import getLogger as get_logxide_logger
 
 
+def test_intercept_handler_accepts_record_without_arguments():
+    from logxide import MemoryHandler
+    from logxide.interceptor import InterceptHandler
+
+    logger = get_logxide_logger("intercept.noargs")
+    logger.setLevel(lx_logging.DEBUG)
+    logger.propagate = False
+    memory = MemoryHandler()
+    logger.addHandler(memory)
+    record = _std_logging.LogRecord(
+        "intercept.noargs", 40, "qa.py", 1, "LITERAL", None, None
+    )
+    try:
+        InterceptHandler().emit(record)
+        lx_logging.flush()
+        assert [item.getMessage() for item in memory.records] == ["LITERAL"]
+    finally:
+        logger.removeHandler(memory)
+
+
 def test_intercept_stdlib_helper_function(caplog):
     # 1. Setup Rust Capture
     # We must explicitly add the caplog handler directly to the Rust PyLogger

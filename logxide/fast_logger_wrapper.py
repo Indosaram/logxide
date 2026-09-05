@@ -119,9 +119,7 @@ class FastLoggerWrapper:
         """
         if not self._is_enabled_for(ERROR):
             return
-        # exception() method in Rust requires Python GIL context
-        # We need to call it directly without kwargs manipulation
-        return self._rust_logger.exception(msg, *args)
+        return self._rust_logger.exception(msg, *args, exc_info=exc_info, **kwargs)
 
     def log(self, level, msg, *args, **kwargs):
         """

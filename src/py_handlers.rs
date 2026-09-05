@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::core::{LogLevel, LogRecord};
+use crate::core::LogRecord;
 use crate::formatter::{ColorFormatter, Formatter, NoOpFormatter, PythonFormatter};
 use crate::globals::check_caller_info_needed;
 use crate::handler::{
@@ -49,7 +49,7 @@ impl PyFormatter {
     }
 
     /// Format a log record.
-    pub fn format(&self, record: &LogRecord) -> String {
+    pub fn format(&self, record: &LogRecord) -> PyResult<String> {
         self.inner.format(record)
     }
 }
@@ -93,7 +93,7 @@ impl PyColorFormatter {
     }
 
     /// Format a log record with ANSI colors.
-    pub fn format(&self, record: &LogRecord) -> String {
+    pub fn format(&self, record: &LogRecord) -> PyResult<String> {
         self.inner.format(record)
     }
 }
@@ -114,26 +114,26 @@ impl PyFileHandler {
         Ok(Self { inner: Arc::new(h) })
     }
 
+    #[pyo3(name = "setLevel")]
     fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level_int = check_level(py, level)?;
-        self.inner
-            .set_level(LogLevel::from_usize(level_int as usize));
+        self.inner.set_level(level_int);
         Ok(())
     }
 
     /// Set the flush level. Records at or above this level trigger immediate flush.
     /// Default is ERROR (40).
     #[pyo3(name = "setFlushLevel")]
-    fn set_flush_level(&self, level: u32) -> PyResult<()> {
-        self.inner
-            .set_flush_level(LogLevel::from_usize(level as usize));
+    fn set_flush_level(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
+        let level_int = check_level(py, level)?;
+        self.inner.set_flush_level(level_int);
         Ok(())
     }
 
     /// Get the current flush level.
     #[pyo3(name = "getFlushLevel")]
-    fn get_flush_level(&self) -> PyResult<u32> {
-        Ok(self.inner.get_flush_level() as u32)
+    fn get_flush_level(&self) -> PyResult<i64> {
+        Ok(self.inner.get_flush_level())
     }
 
     /// Set an error callback function.
@@ -145,7 +145,9 @@ impl PyFileHandler {
                 self.inner
                     .set_error_callback(Some(Arc::new(move |msg: String| {
                         Python::attach(|py| {
-                            let _ = cb.call1(py, (msg,));
+                            if let Err(error) = cb.call1(py, (msg,)) {
+                                error.write_unraisable(py, Some(cb.bind(py)));
+                            }
                         });
                     })));
             }
@@ -214,10 +216,10 @@ impl PyStreamHandler {
         Ok(Self { inner: Arc::new(h) })
     }
 
+    #[pyo3(name = "setLevel")]
     fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level_int = check_level(py, level)?;
-        self.inner
-            .set_level(LogLevel::from_usize(level_int as usize));
+        self.inner.set_level(level_int);
         Ok(())
     }
 
@@ -230,7 +232,9 @@ impl PyStreamHandler {
                 self.inner
                     .set_error_callback(Some(Arc::new(move |msg: String| {
                         Python::attach(|py| {
-                            let _ = cb.call1(py, (msg,));
+                            if let Err(error) = cb.call1(py, (msg,)) {
+                                error.write_unraisable(py, Some(cb.bind(py)));
+                            }
                         });
                     })));
             }
@@ -292,25 +296,25 @@ impl PyRotatingFileHandler {
         Ok(Self { inner: Arc::new(h) })
     }
 
+    #[pyo3(name = "setLevel")]
     fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level_int = check_level(py, level)?;
-        self.inner
-            .set_level(LogLevel::from_usize(level_int as usize));
+        self.inner.set_level(level_int);
         Ok(())
     }
 
     /// Set the flush level. Records at or above this level trigger immediate flush.
     #[pyo3(name = "setFlushLevel")]
-    fn set_flush_level(&self, level: u32) -> PyResult<()> {
-        self.inner
-            .set_flush_level(LogLevel::from_usize(level as usize));
+    fn set_flush_level(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
+        let level_int = check_level(py, level)?;
+        self.inner.set_flush_level(level_int);
         Ok(())
     }
 
     /// Get the current flush level.
     #[pyo3(name = "getFlushLevel")]
-    fn get_flush_level(&self) -> PyResult<u32> {
-        Ok(self.inner.get_flush_level() as u32)
+    fn get_flush_level(&self) -> PyResult<i64> {
+        Ok(self.inner.get_flush_level())
     }
 
     /// Set an error callback function.
@@ -322,7 +326,9 @@ impl PyRotatingFileHandler {
                 self.inner
                     .set_error_callback(Some(Arc::new(move |msg: String| {
                         Python::attach(|py| {
-                            let _ = cb.call1(py, (msg,));
+                            if let Err(error) = cb.call1(py, (msg,)) {
+                                error.write_unraisable(py, Some(cb.bind(py)));
+                            }
                         });
                     })));
             }
@@ -440,10 +446,10 @@ impl PyHTTPHandler {
         Ok(Self { inner: Arc::new(h) })
     }
 
+    #[pyo3(name = "setLevel")]
     fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level_int = check_level(py, level)?;
-        self.inner
-            .set_level(LogLevel::from_usize(level_int as usize));
+        self.inner.set_level(level_int);
         Ok(())
     }
 
@@ -478,16 +484,16 @@ impl PyHTTPHandler {
     /// Default is ERROR (40). Use logging.CRITICAL (50) to flush only on critical.
     /// Use logging.DEBUG (10) to flush on every record.
     #[pyo3(name = "setFlushLevel")]
-    fn set_flush_level(&self, level: u32) -> PyResult<()> {
-        self.inner
-            .set_flush_level(LogLevel::from_usize(level as usize));
+    fn set_flush_level(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
+        let level_int = check_level(py, level)?;
+        self.inner.set_flush_level(level_int);
         Ok(())
     }
 
     /// Get the current flush level.
     #[pyo3(name = "getFlushLevel")]
-    fn get_flush_level(&self) -> PyResult<u32> {
-        Ok(self.inner.get_flush_level() as u32)
+    fn get_flush_level(&self) -> PyResult<i64> {
+        Ok(self.inner.get_flush_level())
     }
 
     fn emit(&self, _py: Python, record: &Bound<PyAny>) -> PyResult<()> {
@@ -545,10 +551,10 @@ impl PyOTLPHandler {
         Ok(Self { inner: Arc::new(h) })
     }
 
+    #[pyo3(name = "setLevel")]
     fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level_int = check_level(py, level)?;
-        self.inner
-            .set_level(LogLevel::from_usize(level_int as usize));
+        self.inner.set_level(level_int);
         Ok(())
     }
 
@@ -625,14 +631,14 @@ impl PyMemoryHandler {
     /// Returns all captured messages as a single newline-separated string.
     /// Compatible with pytest caplog.text
     #[getter]
-    pub fn text(&self) -> String {
+    pub fn text(&self) -> PyResult<String> {
         self.inner.get_text()
     }
 
     /// Returns record tuples in pytest caplog format: (logger_name, level_num, message).
     /// Compatible with pytest caplog.record_tuples
     #[getter]
-    pub fn record_tuples(&self) -> Vec<(String, i32, String)> {
+    pub fn record_tuples(&self) -> PyResult<Vec<(String, i64, String)>> {
         self.inner.get_record_tuples()
     }
 
@@ -644,8 +650,7 @@ impl PyMemoryHandler {
     #[pyo3(name = "setLevel")]
     pub fn set_level(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level_int = check_level(py, level)?;
-        self.inner
-            .set_level(LogLevel::from_usize(level_int as usize));
+        self.inner.set_level(level_int);
         Ok(())
     }
 

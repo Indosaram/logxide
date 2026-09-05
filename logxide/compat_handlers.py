@@ -7,11 +7,13 @@ Rust native handlers for maximum performance.
 """
 
 import contextlib
+import logging
 import re
 import string
 import sys
 import time
 import traceback
+from typing import Literal
 
 NOTSET = 0
 DEBUG = 10
@@ -135,105 +137,28 @@ class NullHandler:
         pass
 
 
-class Formatter:
-    def __init__(self, fmt=None, datefmt=None, style="%", validate=True, **kwargs):
-        self.fmt = fmt if fmt else "%(message)s"
-        self.datefmt = datefmt
-        self.style = style
-        self.validate = validate
-        self._kwargs = kwargs
-        if isinstance(self.fmt, str):
-            try:
-                from . import logxide
+class Formatter(logging.Formatter):
+    """Stdlib formatting semantics with LogXide caller-info activation."""
 
-                logxide.logging.activate_caller_info(self.fmt)
-            except ImportError:
-                pass
+    def __init__(
+        self,
+        fmt=None,
+        datefmt=None,
+        style: Literal["%", "{", "$"] = "%",
+        validate=True,
+        **kwargs,
+    ):
+        super().__init__(fmt, datefmt, style, validate, **kwargs)
+        self.fmt = self._fmt
+        self.style = style
+        from . import logxide
+
+        logxide.logging.activate_caller_info(self.fmt)
 
     def format(self, record):
         if isinstance(record, dict):
-            record_dict = record.copy()
-        elif hasattr(record, "__dict__"):
-            record_dict = record.__dict__.copy()
-        else:
-            record_dict = {}
-
-        if "message" not in record_dict or not record_dict["message"]:
-            if hasattr(record, "getMessage"):
-                record_dict["message"] = record.getMessage()
-            elif "msg" in record_dict:
-                record_dict["message"] = record_dict["msg"]
-            else:
-                record_dict["message"] = getattr(record, "msg", str(record))
-
-        if "asctime" not in record_dict and "%(asctime)" in self.fmt:
-            record_dict["asctime"] = self.formatTime(record, self.datefmt)
-
-        try:
-            s = self.fmt % record_dict
-            return s
-        except (KeyError, ValueError, TypeError):
-            return record_dict.get("message", str(record))
-
-    def formatTime(self, record, datefmt=None):
-        """
-        Format the time for a record.
-
-        Args:
-            record: LogRecord instance
-            datefmt: Date format string (if None, uses default format)
-
-        Returns:
-            Formatted time string
-        """
-        if isinstance(record, dict):
-            ct = record.get("created", time.time())
-        else:
-            ct = getattr(record, "created", time.time())
-
-        if datefmt:
-            s = time.strftime(datefmt, time.localtime(ct))
-        else:
-            t = time.localtime(ct)
-            s = time.strftime("%Y-%m-%d %H:%M:%S", t)
-            if isinstance(record, dict):
-                msecs = record.get("msecs", 0)
-            else:
-                msecs = getattr(record, "msecs", 0)
-            s = f"{s},{int(msecs)}"
-        return s
-
-    def formatException(self, ei):
-        """
-        Format exception information.
-
-        Args:
-            ei: Exception info tuple (type, value, traceback)
-
-        Returns:
-            Formatted exception string
-        """
-        import io
-
-        sio = io.StringIO()
-        traceback.print_exception(ei[1], limit=None, file=sio)
-        s = sio.getvalue()
-        sio.close()
-        if s[-1:] == "\n":
-            s = s[:-1]
-        return s
-
-    def formatStack(self, stack_info):
-        """
-        Format stack information.
-
-        Args:
-            stack_info: Stack info string
-
-        Returns:
-            Formatted stack string
-        """
-        return stack_info
+            record = logging.makeLogRecord(record)
+        return super().format(record)
 
 
 class Handler:

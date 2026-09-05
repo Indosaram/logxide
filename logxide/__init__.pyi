@@ -3,7 +3,16 @@ Type stubs for LogXide - High-performance logging for Python
 """
 
 from collections.abc import Callable
-from typing import IO, Any
+from typing import Any
+
+from .compat_handlers import Formatter as Formatter
+from .compat_handlers import Handler as Handler
+from .compat_handlers import NullHandler as NullHandler
+from .compat_handlers import StreamHandler as _CompatStreamHandler
+from .handlers import FileHandler as FileHandler
+from .handlers import StreamHandler as StreamHandler
+from .handlers import TimedRotatingFileHandler as TimedRotatingFileHandler
+from .interceptor import intercept_stdlib as intercept_stdlib
 
 # Version information
 __version__: str
@@ -98,51 +107,6 @@ class LoggerAdapter:
 
     pass
 
-class NullHandler:
-    """A handler that does nothing."""
-
-    def __init__(self) -> None: ...
-    def handle(self, record: LogRecord) -> None: ...
-    def emit(self, record: LogRecord) -> None: ...
-    def __call__(self, record: LogRecord) -> None: ...
-
-class Formatter:
-    """Basic formatter class."""
-
-    def __init__(self, fmt: str | None = None, datefmt: str | None = None) -> None: ...
-    def format(self, record: LogRecord) -> str: ...
-
-class Handler:
-    """Basic handler class."""
-
-    def __init__(self) -> None: ...
-    def handle(self, record: LogRecord) -> None: ...
-    def emit(self, record: LogRecord) -> None: ...
-    def setFormatter(self, formatter: Formatter) -> None: ...
-    def setLevel(self, level: LogLevel) -> None: ...
-    def handleError(self, record: LogRecord) -> None: ...
-    @property
-    def terminator(self) -> str: ...
-    def __call__(self, record: LogRecord) -> None: ...
-
-class StreamHandler(Handler):
-    """Stream handler class."""
-
-    def __init__(self, stream: IO[str] | None = None) -> None: ...
-    def emit(self, record: LogRecord) -> None: ...
-    def flush(self) -> None: ...
-
-class FileHandler(StreamHandler):
-    """File handler class."""
-
-    def __init__(
-        self,
-        filename: str,
-        mode: str = "a",
-        encoding: str | None = None,
-        delay: bool = False,
-    ) -> None: ...
-
 class LoggingManager:
     """Mock logging manager for compatibility."""
 
@@ -205,7 +169,7 @@ class _LoggingModule:
     NullHandler: type[NullHandler]
     Formatter: type[Formatter]
     Handler: type[Handler]
-    StreamHandler: type[StreamHandler]
+    StreamHandler: type[_CompatStreamHandler]
     LoggingManager: type[LoggingManager]
 
     # Attributes

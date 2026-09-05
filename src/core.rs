@@ -10,11 +10,35 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
+use once_cell::sync::Lazy;
+use parking_lot::RwLock;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use pyo3::IntoPyObjectExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub static LEVEL_NAMES: Lazy<RwLock<HashMap<i64, String>>> = Lazy::new(|| {
+    let mut m = HashMap::new();
+    m.insert(0, "NOTSET".to_string());
+    m.insert(10, "DEBUG".to_string());
+    m.insert(20, "INFO".to_string());
+    m.insert(30, "WARNING".to_string());
+    m.insert(40, "ERROR".to_string());
+    m.insert(50, "CRITICAL".to_string());
+    RwLock::new(m)
+});
+
+pub fn get_level_name(level: i64) -> String {
+    if let Some(name) = LEVEL_NAMES.read().get(&level) {
+        return name.clone();
+    }
+    format!("Level {level}")
+}
+
+pub fn register_level_name(level: i64, name: &str) {
+    LEVEL_NAMES.write().insert(level, name.to_string());
+}
 
 /// Log levels, matching Python's logging levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -28,7 +52,7 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    pub fn from_usize(level: usize) -> LogLevel {
+    pub fn from_i64(level: i64) -> LogLevel {
         match level {
             10 => LogLevel::Debug,
             20 => LogLevel::Info,
@@ -37,6 +61,10 @@ impl LogLevel {
             50 => LogLevel::Critical,
             _ => LogLevel::NotSet,
         }
+    }
+
+    pub fn from_usize(level: usize) -> LogLevel {
+        Self::from_i64(level as i64)
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -74,22 +102,16 @@ fn json_value_to_py_inner(py: Python, value: &Value, as_tuple: bool) -> PyResult
                 .map(|v| json_value_to_py_inner(py, v, false)) // nested arrays always PyList
                 .collect::<PyResult<Vec<_>>>()?;
             if as_tuple {
-                Ok(PyTuple::new(py, &items)
-                    .expect("Failed to create PyTuple")
-                    .into_any()
-                    .unbind())
+                Ok(PyTuple::new(py, &items)?.into_any().unbind())
             } else {
-                Ok(pyo3::types::PyList::new(py, &items)
-                    .expect("Failed to create PyList")
-                    .into_any()
-                    .unbind())
+                Ok(pyo3::types::PyList::new(py, &items)?.into_any().unbind())
             }
         }
         Value::Object(map) => {
             let dict = PyDict::new(py);
             for (k, v) in map {
                 let py_val = json_value_to_py_inner(py, v, false)?;
-                dict.set_item(k, py_val).expect("Failed to set dict item");
+                dict.set_item(k, py_val)?;
             }
             Ok(dict.into_any().unbind())
         }
@@ -116,7 +138,7 @@ pub struct LogRecord {
     #[pyo3(get, set)]
     pub name: String,
     #[pyo3(get, set)]
-    pub levelno: i32,
+    pub levelno: i64,
     #[pyo3(get, set)]
     pub levelname: String,
     #[pyo3(get, set)]
@@ -165,7 +187,7 @@ impl LogRecord {
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
-        levelno: i32,
+        levelno: i64,
         pathname: String,
         lineno: u32,
         msg: String,
@@ -363,45 +385,31 @@ impl LogRecord {
 }
 
 impl LogRecord {
-    pub fn get_message(&self) -> String {
+    pub fn get_message(&self) -> PyResult<String> {
         match &self.args {
-            None => self.msg.clone(),
-            Some(value) => Python::attach(|py| {
-                let py_args = json_value_to_py(py, value.as_ref())
-                    .expect("Failed to convert args to Python object");
-                let py_msg = self
-                    .msg
-                    .as_str()
-                    .into_pyobject(py)
-                    .expect("Failed to convert msg to Python string");
-                let formatted = py_msg
-                    .call_method1("__mod__", (py_args,))
-                    .expect("String formatting (msg % args) failed");
-                formatted
-                    .str()
-                    .expect("Formatted result is not a string")
-                    .to_string()
-            }),
+            // Preserve the GIL-free path for literal/preformatted messages.
+            None => Ok(self.msg.clone()),
+            Some(_) => Python::attach(|py| self.getMessage(py)),
         }
     }
 }
 
 pub struct Logger {
     pub name: String,
-    pub level: LogLevel,
+    pub level: i64,
     pub handlers: Vec<Arc<dyn crate::handler::Handler + Send + Sync>>,
     pub filters: Vec<Arc<dyn crate::filter::Filter + Send + Sync>>,
     pub parent: Option<Arc<Mutex<Logger>>>,
     pub propagate: bool,
 }
 
-pub fn create_log_record(name: String, level: LogLevel, msg: String) -> LogRecord {
-    create_log_record_with_extra(name, level, msg, None)
+pub fn create_log_record(name: String, levelno: i64, msg: String) -> LogRecord {
+    create_log_record_with_extra(name, levelno, msg, None)
 }
 
 pub fn create_log_record_with_extra(
     name: String,
-    level: LogLevel,
+    levelno: i64,
     msg: String,
     extra: Option<HashMap<String, Value>>,
 ) -> LogRecord {
@@ -420,8 +428,8 @@ pub fn create_log_record_with_extra(
 
     LogRecord {
         name,
-        levelno: level as i32,
-        levelname: level.as_str().to_string(),
+        levelno,
+        levelname: get_level_name(levelno),
         pathname: String::new(),
         filename: String::new(),
         module: String::new(),
@@ -470,7 +478,7 @@ impl Logger {
     pub fn new(name: &str) -> Self {
         Logger {
             name: name.to_string(),
-            level: LogLevel::NotSet,
+            level: 0,
             handlers: Vec::new(),
             filters: Vec::new(),
             parent: None,
@@ -478,29 +486,29 @@ impl Logger {
         }
     }
 
-    pub fn set_level(&mut self, level: LogLevel) {
+    pub fn set_level(&mut self, level: i64) {
         self.level = level;
     }
 
-    pub fn get_effective_level(&self) -> LogLevel {
-        if self.level != LogLevel::NotSet {
+    pub fn get_effective_level(&self) -> i64 {
+        if self.level != 0 {
             return self.level;
         }
         if let Some(ref parent) = self.parent {
             return parent.lock().unwrap().get_effective_level();
         }
-        LogLevel::Warning
+        30
     }
 
     pub fn add_handler(&mut self, handler: Arc<dyn crate::handler::Handler + Send + Sync>) {
         self.handlers.push(handler);
     }
 
-    pub fn is_enabled_for(&self, level: LogLevel) -> bool {
+    pub fn is_enabled_for(&self, level: i64) -> bool {
         level >= self.get_effective_level()
     }
 
-    pub fn log(&self, level: LogLevel, msg: &str) {
+    pub fn log(&self, level: i64, msg: &str) {
         if self.is_enabled_for(level) {
             let record = create_log_record(self.name.clone(), level, msg.to_string());
             self.handle(record);
@@ -508,19 +516,19 @@ impl Logger {
     }
 
     pub fn debug(&self, msg: &str) {
-        self.log(LogLevel::Debug, msg);
+        self.log(10, msg);
     }
     pub fn info(&self, msg: &str) {
-        self.log(LogLevel::Info, msg);
+        self.log(20, msg);
     }
     pub fn warning(&self, msg: &str) {
-        self.log(LogLevel::Warning, msg);
+        self.log(30, msg);
     }
     pub fn error(&self, msg: &str) {
-        self.log(LogLevel::Error, msg);
+        self.log(40, msg);
     }
     pub fn critical(&self, msg: &str) {
-        self.log(LogLevel::Critical, msg);
+        self.log(50, msg);
     }
 
     pub fn handle(&self, record: LogRecord) {
@@ -589,7 +597,6 @@ impl LoggerManager {
     }
 }
 
-use once_cell::sync::Lazy;
 pub static LOGGER_MANAGER: Lazy<LoggerManager> = Lazy::new(LoggerManager::new);
 
 pub fn get_logger(name: &str) -> Arc<Mutex<Logger>> {

@@ -23,6 +23,8 @@
 //! providing both flexibility and reasonable performance for log formatting.
 
 use chrono::TimeZone;
+use pyo3::exceptions::PyValueError;
+use pyo3::PyResult;
 use std::cell::RefCell;
 use std::fmt::Write;
 
@@ -41,7 +43,7 @@ thread_local! {
 }
 
 pub trait Formatter: Send + Sync {
-    fn format(&self, record: &crate::core::LogRecord) -> String;
+    fn format(&self, record: &crate::core::LogRecord) -> PyResult<String>;
 }
 
 /// Sentinel formatter used as the default in handlers so the formatter slot can be
@@ -51,7 +53,7 @@ pub trait Formatter: Send + Sync {
 pub struct NoOpFormatter;
 
 impl Formatter for NoOpFormatter {
-    fn format(&self, record: &crate::core::LogRecord) -> String {
+    fn format(&self, record: &crate::core::LogRecord) -> PyResult<String> {
         record.get_message()
     }
 }
@@ -87,19 +89,19 @@ impl Formatter for DefaultFormatter {
     /// # Returns
     ///
     /// Formatted string in the format: `[LEVELNAME] logger_name: message`
-    fn format(&self, record: &crate::core::LogRecord) -> String {
+    fn format(&self, record: &crate::core::LogRecord) -> PyResult<String> {
         // Simple format: "[LEVELNAME] logger_name: msg"
         let mut result = format!(
             "[{}] {}: {}",
             record.levelname,
             record.name,
-            record.get_message()
+            record.get_message()?
         );
         if let Some(ref exc_text) = record.exc_text {
             result.push('\n');
             result.push_str(exc_text);
         }
-        result
+        Ok(result)
     }
 }
 
@@ -306,7 +308,7 @@ impl PythonFormatter {
 /// Provides comprehensive Python logging format string support with regex-based
 /// pattern matching for advanced formatting features like padding and alignment.
 impl Formatter for PythonFormatter {
-    fn format(&self, record: &crate::core::LogRecord) -> String {
+    fn format(&self, record: &crate::core::LogRecord) -> PyResult<String> {
         FMT_SCRATCH.with(|cell| {
             // Reentrancy guard: a record's `__str__` may recursively trigger a
             // log call on the same thread while we still hold the scratch
@@ -314,19 +316,19 @@ impl Formatter for PythonFormatter {
             // RefCell::borrow_mut().
             if let Ok(mut result) = cell.try_borrow_mut() {
                 result.clear();
-                self.format_into(record, &mut result);
-                result.clone()
+                self.format_into(record, &mut result)?;
+                Ok(result.clone())
             } else {
                 let mut result = String::with_capacity(self.format_string.len() + 128);
-                self.format_into(record, &mut result);
-                result
+                self.format_into(record, &mut result)?;
+                Ok(result)
             }
         })
     }
 }
 
 impl PythonFormatter {
-    fn format_into(&self, record: &crate::core::LogRecord, result: &mut String) {
+    fn format_into(&self, record: &crate::core::LogRecord, result: &mut String) -> PyResult<()> {
         if result.capacity() < self.format_string.len() + 128 {
             result.reserve(self.format_string.len() + 128 - result.capacity());
         }
@@ -371,7 +373,7 @@ impl PythonFormatter {
                 "processName" => &record.process_name,
                 "process" => int_buf.format(record.process),
                 "message" => {
-                    owned = record.get_message();
+                    owned = record.get_message()?;
                     &owned
                 }
                 "created" => {
@@ -383,8 +385,8 @@ impl PythonFormatter {
                     &owned
                 }
                 "asctime" => {
-                    let s = asctime_cache.get_or_insert_with(|| {
-                        if let Some(date_fmt) = date_format {
+                    if asctime_cache.is_none() {
+                        let formatted = if let Some(date_fmt) = date_format {
                             let datetime = chrono::Local
                                 .timestamp_opt(
                                     record.created as i64,
@@ -392,7 +394,12 @@ impl PythonFormatter {
                                 )
                                 .single()
                                 .unwrap_or_else(chrono::Local::now);
-                            datetime.format(date_fmt).to_string()
+                            {
+                                let mut formatted = String::new();
+                                write!(formatted, "{}", datetime.format(date_fmt))
+                                    .map_err(|_| PyValueError::new_err("invalid date format"))?;
+                                formatted
+                            }
                         } else {
                             let sec = record.created as i64;
                             ASCTIME_SECOND_CACHE.with(|cell| {
@@ -407,9 +414,10 @@ impl PythonFormatter {
                                 }
                                 cached.1.clone()
                             })
-                        }
-                    });
-                    s.as_str()
+                        };
+                        asctime_cache = Some(formatted);
+                    }
+                    asctime_cache.as_deref().unwrap_or_default()
                 }
                 other => {
                     owned = if let Some(ref extra_fields) = record.extra {
@@ -444,6 +452,7 @@ impl PythonFormatter {
             result.push('\n');
             result.push_str(exc_text);
         }
+        Ok(())
     }
 }
 
@@ -552,7 +561,7 @@ impl Formatter for ColorFormatter {
     ///
     /// Delegates to the pre-built inner PythonFormatter, whose token plan handles the
     /// %(ansi_level_color)s / %(ansi_reset_color)s fields alongside the standard ones.
-    fn format(&self, record: &crate::core::LogRecord) -> String {
+    fn format(&self, record: &crate::core::LogRecord) -> PyResult<String> {
         self.inner.format(record)
     }
 }

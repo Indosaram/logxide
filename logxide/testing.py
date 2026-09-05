@@ -158,17 +158,13 @@ class LogCaptureFixture:
 
             level = getattr(_logging, level.upper())
         handler = self._ensure_handler()
-        try:
-            old_level = handler._inner.level if hasattr(handler, "_inner") else None
-        except Exception:
-            old_level = None
+        old_level = handler.level
 
         handler.setLevel(level)
         try:
             yield
         finally:
-            if old_level is not None:
-                handler.setLevel(old_level)
+            handler.setLevel(old_level)
 
 
 @contextmanager

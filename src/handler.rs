@@ -10,14 +10,34 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::core::{LogLevel, LogRecord};
+use crate::core::LogRecord;
 use crate::filter::Filter;
 use crate::formatter::{Formatter, NoOpFormatter};
+
+type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Report a handled native failure through Python's redirected stderr, without record data.
+/// Called only after releasing handler locks; the successful native path stays GIL-free.
+pub(crate) fn report_error(message: &str) {
+    Python::attach(|py| {
+        let result = py.import("sys").and_then(|sys| {
+            sys.getattr("stderr")?
+                .call_method1("write", (format!("[LogXide Error] {message}\n"),))
+        });
+        if let Err(error) = result {
+            // stderr itself can fail (e.g. a broken pipe). Do not panic while reporting it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "[LogXide Error] {message}; stderr failed: {error}"
+            );
+        }
+    });
+}
 
 fn default_formatter() -> Arc<dyn Formatter + Send + Sync> {
     Arc::new(NoOpFormatter)
@@ -106,13 +126,14 @@ pub struct StreamHandler {
     drop_rx: crossbeam_channel::Receiver<String>,
     flush_signal: crossbeam_channel::Sender<()>,
     flush_done: crossbeam_channel::Receiver<()>,
-    level: AtomicU8,
+    level: AtomicI64,
     dispatch_mode: AtomicU8,
     overflow: OverflowStrategy,
     flush_timeout: Duration,
     emitted: AtomicU64,
     queue_dropped: AtomicU64,
     formatter: parking_lot::Mutex<Arc<dyn Formatter + Send + Sync>>,
+    error_callback: Arc<parking_lot::Mutex<Option<ErrorCallback>>>,
 }
 
 impl StreamHandler {
@@ -122,6 +143,8 @@ impl StreamHandler {
         let (flush_tx, flush_rx) = crossbeam_channel::bounded::<()>(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
 
+        let error_callback = Arc::new(parking_lot::Mutex::new(None));
+        let worker_callback = error_callback.clone();
         std::thread::Builder::new()
             .name("logxide-stream".into())
             .spawn(move || {
@@ -130,20 +153,20 @@ impl StreamHandler {
                     if flush_rx.try_recv().is_ok() {
                         // Drain all pending messages
                         while let Ok(msg) = rx.try_recv() {
-                            Self::write_to_dest(dest, &msg);
+                            Self::write_to_dest(dest, &msg, &worker_callback);
                         }
                         let _ = done_tx.try_send(());
                     }
 
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(msg) => {
-                            Self::write_to_dest(dest, &msg);
+                            Self::write_to_dest(dest, &msg, &worker_callback);
                         }
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                             // Drain remaining
                             while let Ok(msg) = rx.try_recv() {
-                                Self::write_to_dest(dest, &msg);
+                                Self::write_to_dest(dest, &msg, &worker_callback);
                             }
                             let _ = done_tx.try_send(());
                             break;
@@ -158,13 +181,14 @@ impl StreamHandler {
             drop_rx,
             flush_signal: flush_tx,
             flush_done: done_rx,
-            level: AtomicU8::new(LogLevel::Debug as u8),
+            level: AtomicI64::new(10),
             dispatch_mode: AtomicU8::new(DispatchMode::Native as u8),
             overflow: OverflowStrategy::DropNewest,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
             emitted: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             formatter: parking_lot::Mutex::new(default_formatter()),
+            error_callback,
         }
     }
 
@@ -176,26 +200,40 @@ impl StreamHandler {
         Self::new_with_dest(StreamDestination::Stderr)
     }
 
-    fn write_to_dest(dest: StreamDestination, msg: &str) {
-        match dest {
-            StreamDestination::Stdout => {
-                let stdout = std::io::stdout();
-                let _ = writeln!(stdout.lock(), "{msg}");
-            }
-            StreamDestination::Stderr => {
-                let stderr = std::io::stderr();
-                let _ = writeln!(stderr.lock(), "{msg}");
+    fn write_to_dest(
+        dest: StreamDestination,
+        msg: &str,
+        error_callback: &parking_lot::Mutex<Option<ErrorCallback>>,
+    ) {
+        let result = match dest {
+            StreamDestination::Stdout => writeln!(std::io::stdout().lock(), "{msg}"),
+            StreamDestination::Stderr => writeln!(std::io::stderr().lock(), "{msg}"),
+        };
+        if let Err(error) = result {
+            let message = format!("StreamHandler write failed: {error}");
+            report_error(&message);
+            let callback = error_callback.lock().clone();
+            if let Some(callback) = callback {
+                callback(message);
             }
         }
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u8, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
     }
 
     /// Set an error callback for this handler.
-    pub fn set_error_callback(&self, _callback: Option<Arc<dyn Fn(String) + Send + Sync>>) {
-        // Error callback not needed for stream handler with channel pattern
+    pub fn set_error_callback(&self, callback: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        *self.error_callback.lock() = callback;
+    }
+
+    fn handle_error(&self, message: String) {
+        report_error(&message);
+        let callback = self.error_callback.lock().clone();
+        if let Some(callback) = callback {
+            callback(message);
+        }
     }
 
     /// Set a formatter for this handler.
@@ -205,8 +243,9 @@ impl StreamHandler {
     }
 
     /// Format a record using the configured formatter, or return the raw message.
-    fn format_record(&self, record: &LogRecord) -> String {
-        self.formatter.lock().format(record)
+    fn format_record(&self, record: &LogRecord) -> PyResult<String> {
+        let formatter = self.formatter.lock().clone();
+        formatter.format(record)
     }
 
     fn enqueue(&self, output: String) {
@@ -262,11 +301,17 @@ impl StreamHandler {
 impl Handler for StreamHandler {
     fn emit(&self, record: &LogRecord) {
         let level = self.level.load(Ordering::Relaxed);
-        if record.levelno < level as i32 {
+        if record.levelno < level {
             return;
         }
         self.emitted.fetch_add(1, Ordering::Relaxed);
-        let output = self.format_record(record);
+        let output = match self.format_record(record) {
+            Ok(output) => output,
+            Err(error) => {
+                self.handle_error(format!("record formatting failed: {error}"));
+                return;
+            }
+        };
         self.enqueue(output);
     }
 
@@ -296,10 +341,11 @@ impl Handler for StreamHandler {
 
 pub struct FileHandler {
     writer: parking_lot::Mutex<BufWriter<File>>,
-    level: AtomicU8,
-    flush_level: AtomicU8,
+    level: AtomicI64,
+    flush_level: AtomicI64,
     dispatch_mode: AtomicU8,
     formatter: parking_lot::Mutex<Arc<dyn Formatter + Send + Sync>>,
+    error_callback: Arc<parking_lot::Mutex<Option<ErrorCallback>>>,
 }
 
 impl FileHandler {
@@ -307,30 +353,41 @@ impl FileHandler {
         let f = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             writer: parking_lot::Mutex::new(BufWriter::new(f)),
-            level: AtomicU8::new(LogLevel::Debug as u8),
-            flush_level: AtomicU8::new(LogLevel::Error as u8),
+            level: AtomicI64::new(10),
+            flush_level: AtomicI64::new(40),
             dispatch_mode: AtomicU8::new(DispatchMode::Native as u8),
             formatter: parking_lot::Mutex::new(default_formatter()),
+            error_callback: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u8, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
     }
 
     /// Set the flush level. Records at or above this level trigger immediate flush.
     /// Default is ERROR (40).
-    pub fn set_flush_level(&self, level: LogLevel) {
-        self.flush_level.store(level as u8, Ordering::Relaxed);
+    pub fn set_flush_level(&self, level: i64) {
+        self.flush_level.store(level, Ordering::Relaxed);
     }
 
     /// Get the current flush level.
-    pub fn get_flush_level(&self) -> u8 {
+    pub fn get_flush_level(&self) -> i64 {
         self.flush_level.load(Ordering::Relaxed)
     }
 
     /// Set an error callback for this handler.
-    pub fn set_error_callback(&self, _callback: Option<Arc<dyn Fn(String) + Send + Sync>>) {}
+    pub fn set_error_callback(&self, callback: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        *self.error_callback.lock() = callback;
+    }
+
+    fn handle_error(&self, message: String) {
+        report_error(&message);
+        let callback = self.error_callback.lock().clone();
+        if let Some(callback) = callback {
+            callback(message);
+        }
+    }
 
     /// Set a formatter for this handler.
     pub fn set_formatter_instance(&self, formatter: Arc<dyn Formatter + Send + Sync>) {
@@ -338,31 +395,43 @@ impl FileHandler {
     }
 
     /// Format a record using the configured formatter, or return the raw message.
-    fn format_record(&self, record: &LogRecord) -> String {
-        self.formatter.lock().format(record)
+    fn format_record(&self, record: &LogRecord) -> PyResult<String> {
+        let formatter = self.formatter.lock().clone();
+        formatter.format(record)
     }
 }
 
 impl Handler for FileHandler {
     fn emit(&self, record: &LogRecord) {
         let level = self.level.load(Ordering::Relaxed);
-        if record.levelno < level as i32 {
+        if record.levelno < level {
             return;
         }
-        let output = self.format_record(record);
-        let mut w = self.writer.lock();
-        if let Err(e) = writeln!(w, "{output}") {
-            eprintln!("[LogXide Error] FileHandler write failed: {e}");
-        }
-        // Level-based flush: flush if record level >= flush_level
-        let flush_level = self.flush_level.load(Ordering::Relaxed);
-        if record.levelno >= flush_level as i32 {
-            let _ = w.flush();
+        let output = match self.format_record(record) {
+            Ok(output) => output,
+            Err(error) => {
+                self.handle_error(format!("record formatting failed: {error}"));
+                return;
+            }
+        };
+        let result = (|| {
+            let mut writer = self.writer.lock();
+            writeln!(writer, "{output}")?;
+            if record.levelno >= self.flush_level.load(Ordering::Relaxed) {
+                writer.flush()?;
+            }
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            self.handle_error(format!("FileHandler write/flush failed: {error}"));
         }
     }
 
     fn flush(&self) {
-        let _ = self.writer.lock().flush();
+        let result = self.writer.lock().flush();
+        if let Err(error) = result {
+            self.handle_error(format!("FileHandler flush failed: {error}"));
+        }
     }
 
     fn dispatch_mode(&self) -> DispatchMode {
@@ -390,10 +459,11 @@ pub struct RotatingFileHandler {
     max_bytes: u64,
     backup_count: u32,
     current_size: std::sync::atomic::AtomicU64,
-    level: AtomicU8,
-    flush_level: AtomicU8,
+    level: AtomicI64,
+    flush_level: AtomicI64,
     dispatch_mode: AtomicU8,
     formatter: parking_lot::Mutex<Arc<dyn Formatter + Send + Sync>>,
+    error_callback: Arc<parking_lot::Mutex<Option<ErrorCallback>>>,
 }
 
 impl RotatingFileHandler {
@@ -410,24 +480,25 @@ impl RotatingFileHandler {
             max_bytes,
             backup_count,
             current_size: std::sync::atomic::AtomicU64::new(initial_size),
-            level: AtomicU8::new(LogLevel::Debug as u8),
-            flush_level: AtomicU8::new(LogLevel::Error as u8),
+            level: AtomicI64::new(10),
+            flush_level: AtomicI64::new(40),
             dispatch_mode: AtomicU8::new(DispatchMode::Native as u8),
             formatter: parking_lot::Mutex::new(default_formatter()),
+            error_callback: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u8, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
     }
 
     /// Set the flush level. Records at or above this level trigger immediate flush.
-    pub fn set_flush_level(&self, level: LogLevel) {
-        self.flush_level.store(level as u8, Ordering::Relaxed);
+    pub fn set_flush_level(&self, level: i64) {
+        self.flush_level.store(level, Ordering::Relaxed);
     }
 
     /// Get the current flush level.
-    pub fn get_flush_level(&self) -> u8 {
+    pub fn get_flush_level(&self) -> i64 {
         self.flush_level.load(Ordering::Relaxed)
     }
 
@@ -437,11 +508,22 @@ impl RotatingFileHandler {
     }
 
     /// Set an error callback for this handler.
-    pub fn set_error_callback(&self, _callback: Option<Arc<dyn Fn(String) + Send + Sync>>) {}
+    pub fn set_error_callback(&self, callback: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        *self.error_callback.lock() = callback;
+    }
+
+    fn handle_error(&self, message: String) {
+        report_error(&message);
+        let callback = self.error_callback.lock().clone();
+        if let Some(callback) = callback {
+            callback(message);
+        }
+    }
 
     /// Format a record using the configured formatter, or return the raw message.
-    fn format_record(&self, record: &LogRecord) -> String {
-        self.formatter.lock().format(record)
+    fn format_record(&self, record: &LogRecord) -> PyResult<String> {
+        let formatter = self.formatter.lock().clone();
+        formatter.format(record)
     }
 
     /// Generate backup filename for given index (e.g., app.log.1, app.log.2)
@@ -461,92 +543,79 @@ impl RotatingFileHandler {
         backup_count: u32,
         writer: &mut BufWriter<File>,
         current_size: &std::sync::atomic::AtomicU64,
-    ) {
-        let _ = writer.flush();
+    ) -> std::io::Result<()> {
+        writer.flush()?;
 
-        if backup_count == 0 {
-            if let Ok(f) = OpenOptions::new().write(true).truncate(true).open(path) {
-                *writer = BufWriter::new(f);
-                current_size.store(0, Ordering::Relaxed);
+        if backup_count > 0 {
+            for i in (1..backup_count).rev() {
+                let src = Self::backup_filename(path, i);
+                let dst = Self::backup_filename(path, i + 1);
+                if src.exists() {
+                    std::fs::rename(&src, &dst)?;
+                }
             }
-            return;
+            // Never truncate the active file unless its backup rename succeeded.
+            std::fs::rename(path, Self::backup_filename(path, 1))?;
         }
 
-        for i in backup_count..backup_count + 10 {
-            let bp = Self::backup_filename(path, i);
-            if bp.exists() {
-                let _ = std::fs::remove_file(&bp);
-            } else {
-                break;
-            }
-        }
-
-        for i in (1..backup_count).rev() {
-            let src = Self::backup_filename(path, i);
-            let dst = Self::backup_filename(path, i + 1);
-            if src.exists() {
-                let _ = std::fs::rename(&src, &dst);
-            }
-        }
-
-        let _ = std::fs::rename(path, Self::backup_filename(path, 1));
-
-        match OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(path)
-        {
-            Ok(f) => {
-                *writer = BufWriter::new(f);
-                current_size.store(0, Ordering::Relaxed);
-            }
-            Err(e) => {
-                eprintln!("[LogXide Error] RotatingFileHandler: failed to create new file: {e}");
-            }
-        }
+            .open(path)?;
+        *writer = BufWriter::new(file);
+        current_size.store(0, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 impl Handler for RotatingFileHandler {
     fn emit(&self, record: &LogRecord) {
         let level = self.level.load(Ordering::Relaxed);
-        if record.levelno < level as i32 {
+        if record.levelno < level {
             return;
         }
 
-        let output = self.format_record(record);
+        let output = match self.format_record(record) {
+            Ok(output) => output,
+            Err(error) => {
+                self.handle_error(format!("record formatting failed: {error}"));
+                return;
+            }
+        };
         let message_bytes = output.len() as u64 + 1;
 
-        let mut w = self.writer.lock();
-
-        // Check rotation
-        let cur = self.current_size.load(Ordering::Relaxed);
-        if self.max_bytes > 0 && cur + message_bytes > self.max_bytes {
-            Self::do_rotation(
-                &self.filename,
-                self.backup_count,
-                &mut w,
-                &self.current_size,
-            );
-        }
-
-        if let Err(e) = writeln!(w, "{output}") {
-            eprintln!("[LogXide Error] RotatingFileHandler write failed: {e}");
-        } else {
+        let result = (|| {
+            let mut writer = self.writer.lock();
+            let cur = self.current_size.load(Ordering::Relaxed);
+            if self.max_bytes > 0 && cur + message_bytes > self.max_bytes {
+                Self::do_rotation(
+                    &self.filename,
+                    self.backup_count,
+                    &mut writer,
+                    &self.current_size,
+                )?;
+            }
+            writeln!(writer, "{output}")?;
             self.current_size
                 .fetch_add(message_bytes, Ordering::Relaxed);
-        }
-
-        // Level-based flush
-        let flush_level = self.flush_level.load(Ordering::Relaxed);
-        if record.levelno >= flush_level as i32 {
-            let _ = w.flush();
+            if record.levelno >= self.flush_level.load(Ordering::Relaxed) {
+                writer.flush()?;
+            }
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            self.handle_error(format!(
+                "RotatingFileHandler rotation/write/flush failed: {error}"
+            ));
         }
     }
 
     fn flush(&self) {
-        let _ = self.writer.lock().flush();
+        let result = self.writer.lock().flush();
+        if let Err(error) = result {
+            self.handle_error(format!("RotatingFileHandler flush failed: {error}"));
+        }
     }
 
     fn dispatch_mode(&self) -> DispatchMode {
@@ -573,8 +642,8 @@ pub struct HTTPHandler {
     drop_rx: crossbeam_channel::Receiver<LogRecord>,
     flush_signal: crossbeam_channel::Sender<()>,
     flush_done: crossbeam_channel::Receiver<()>,
-    level: AtomicU8,
-    flush_level: AtomicU8,
+    level: AtomicI64,
+    flush_level: AtomicI64,
     shutdown: Arc<AtomicBool>,
     stopped: AtomicBool,
     overflow: OverflowStrategy,
@@ -666,12 +735,18 @@ impl HTTPHandler {
         let sink_ack_worker = sink_acknowledged.clone();
         let delivery_failed_worker = delivery_failed.clone();
 
+        let flush_timeout = DEFAULT_FLUSH_TIMEOUT;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10).min(flush_timeout))
+            .timeout(flush_timeout)
+            .build();
         let handle = std::thread::spawn(move || {
             let mut buffer = Vec::with_capacity(batch_size);
             let mut last_flush = std::time::Instant::now();
 
             let send = |buffer: &mut Vec<LogRecord>| {
                 Self::send_batch_with_callbacks(
+                    &agent,
                     &url,
                     &headers,
                     &global_context,
@@ -745,8 +820,8 @@ impl HTTPHandler {
             drop_rx,
             flush_signal: flush_tx,
             flush_done: done_rx,
-            level: AtomicU8::new(LogLevel::Debug as u8),
-            flush_level: AtomicU8::new(LogLevel::Error as u8),
+            level: AtomicI64::new(10),
+            flush_level: AtomicI64::new(40),
             shutdown,
             stopped: AtomicBool::new(false),
             overflow: config.overflow,
@@ -808,6 +883,7 @@ impl HTTPHandler {
     }
 
     fn send_batch_with_callbacks(
+        agent: &ureq::Agent,
         url: &str,
         headers: &HashMap<String, String>,
         global_context: &HashMap<String, Value>,
@@ -825,24 +901,25 @@ impl HTTPHandler {
         let batch = std::mem::take(buffer);
         let batch_len = batch.len() as u64;
 
-        let json_payload: Value = if transform_callback.is_none() && context_provider.is_none() {
-            // FAST PATH (§3): no callbacks => build the payload in pure Rust with NO
-            // Python::attach. Byte-identical to the previous no-callback default branch
-            // (dynamic_context is empty when context_provider is None).
-            let records_with_context: Vec<Value> = batch
+        let payload: PyResult<Value> = (|| {
+            let records_with_context = batch
                 .iter()
                 .map(|rec| {
-                    let mut rec_map = serde_json::to_value(rec).unwrap_or(Value::Null);
-                    if let Value::Object(ref mut obj) = rec_map {
-                        for (k, v) in global_context {
-                            obj.insert(k.clone(), v.clone());
+                    let mut value = serde_json::to_value(rec).map_err(|error| {
+                        pyo3::exceptions::PyValueError::new_err(error.to_string())
+                    })?;
+                    if let Value::Object(ref mut obj) = value {
+                        for (key, value) in global_context {
+                            obj.insert(key.clone(), value.clone());
                         }
                     }
-                    rec_map
+                    Ok(value)
                 })
-                .collect();
-            Value::Array(records_with_context)
-        } else {
+                .collect::<PyResult<Vec<_>>>()?;
+            if transform_callback.is_none() && context_provider.is_none() {
+                // No callbacks: successful serialization and delivery stay GIL-free.
+                return Ok(Value::Array(records_with_context));
+            }
             Python::attach(|py| {
                 let dynamic_context: HashMap<String, Value> = context_provider
                     .as_ref()
@@ -859,66 +936,49 @@ impl HTTPHandler {
                         })
                     })
                     .unwrap_or_default();
-
-                if let Some(ref cb) = transform_callback {
-                    let records_list: Vec<Value> = batch
-                        .iter()
-                        .map(|rec| {
-                            let mut rec_map = serde_json::to_value(rec).unwrap_or(Value::Null);
-                            if let Value::Object(ref mut obj) = rec_map {
-                                for (k, v) in global_context {
-                                    obj.insert(k.clone(), v.clone());
-                                }
-                                for (k, v) in &dynamic_context {
-                                    obj.insert(k.clone(), v.clone());
-                                }
-                            }
-                            rec_map
-                        })
-                        .collect();
-
-                    let py_records = serde_json::to_string(&records_list).ok().and_then(|s| {
-                        py.import("json")
-                            .ok()
-                            .and_then(|json_mod| json_mod.call_method1("loads", (s,)).ok())
-                    });
-
-                    if let Some(py_recs) = py_records {
-                        if let Ok(result) = cb.call1(py, (py_recs,)) {
-                            if let Ok(json_mod) = py.import("json") {
-                                if let Ok(json_str) = json_mod.call_method1("dumps", (result,)) {
-                                    if let Ok(s) = json_str.extract::<String>() {
-                                        if let Ok(v) = serde_json::from_str(&s) {
-                                            return v;
-                                        }
-                                    }
-                                }
-                            }
+                let mut records = records_with_context;
+                for value in &mut records {
+                    if let Value::Object(ref mut obj) = value {
+                        for (key, value) in &dynamic_context {
+                            obj.insert(key.clone(), value.clone());
                         }
                     }
                 }
-
-                let records_with_context: Vec<Value> = batch
-                    .iter()
-                    .map(|rec| {
-                        let mut rec_map = serde_json::to_value(rec).unwrap_or(Value::Null);
-                        if let Value::Object(ref mut obj) = rec_map {
-                            for (k, v) in global_context {
-                                obj.insert(k.clone(), v.clone());
-                            }
-                            for (k, v) in &dynamic_context {
-                                obj.insert(k.clone(), v.clone());
-                            }
-                        }
-                        rec_map
-                    })
-                    .collect();
-
-                Value::Array(records_with_context)
+                if let Some(cb) = transform_callback {
+                    let json = py.import("json")?;
+                    let serialized = serde_json::to_string(&records).map_err(|error| {
+                        pyo3::exceptions::PyValueError::new_err(error.to_string())
+                    })?;
+                    let py_records = json.call_method1("loads", (serialized,))?;
+                    let transformed = cb.call1(py, (py_records,))?;
+                    let serialized: String =
+                        json.call_method1("dumps", (transformed,))?.extract()?;
+                    return serde_json::from_str(&serialized).map_err(|error| {
+                        pyo3::exceptions::PyValueError::new_err(error.to_string())
+                    });
+                }
+                Ok(Value::Array(records))
             })
+        })();
+        let json_payload = match payload {
+            Ok(payload) => payload,
+            Err(error) => {
+                delivery_failed.fetch_add(batch_len, Ordering::Relaxed);
+                let message = format!("HTTPHandler transform/serialization failed: {error}");
+                report_error(&message);
+                if let Some(cb) = error_callback {
+                    Python::attach(|py| {
+                        if let Err(error) = cb.call1(py, (message,)) {
+                            error.write_unraisable(py, Some(cb.bind(py)));
+                        }
+                    });
+                }
+                // Fail closed: the original batch must never be used as a fallback.
+                return;
+            }
         };
 
-        let mut request = ureq::post(url).set("Content-Type", "application/json");
+        let mut request = agent.post(url).set("Content-Type", "application/json");
         for (key, value) in headers {
             request = request.set(key, value);
         }
@@ -931,7 +991,9 @@ impl HTTPHandler {
                 delivery_failed.fetch_add(batch_len, Ordering::Relaxed);
                 if let Some(ref cb) = error_callback {
                     Python::attach(|py| {
-                        let _ = cb.call1(py, (e.to_string(),));
+                        if let Err(error) = cb.call1(py, (e.to_string(),)) {
+                            error.write_unraisable(py, Some(cb.bind(py)));
+                        }
                     });
                 }
             }
@@ -963,18 +1025,18 @@ impl HTTPHandler {
         )
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u8, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
     }
 
     /// Set the flush level. Records at or above this level trigger immediate flush.
     /// Default is ERROR (40).
-    pub fn set_flush_level(&self, level: LogLevel) {
-        self.flush_level.store(level as u8, Ordering::Relaxed);
+    pub fn set_flush_level(&self, level: i64) {
+        self.flush_level.store(level, Ordering::Relaxed);
     }
 
     /// Get the current flush level.
-    pub fn get_flush_level(&self) -> u8 {
+    pub fn get_flush_level(&self) -> i64 {
         self.flush_level.load(Ordering::Relaxed)
     }
 }
@@ -982,7 +1044,7 @@ impl HTTPHandler {
 impl Handler for HTTPHandler {
     fn emit(&self, record: &LogRecord) {
         let level = self.level.load(Ordering::Relaxed);
-        if record.levelno < level as i32 {
+        if record.levelno < level {
             return;
         }
         self.emitted.fetch_add(1, Ordering::Relaxed);
@@ -990,7 +1052,7 @@ impl Handler for HTTPHandler {
 
         // Level-based flush: immediately flush if record level >= flush_level
         let flush_level = self.flush_level.load(Ordering::Relaxed);
-        if record.levelno >= flush_level as i32 {
+        if record.levelno >= flush_level {
             let _ = self.flush_signal.try_send(());
         }
     }
@@ -1027,7 +1089,7 @@ pub struct OTLPHandler {
     drop_rx: crossbeam_channel::Receiver<LogRecord>,
     flush_signal: crossbeam_channel::Sender<()>,
     flush_done: crossbeam_channel::Receiver<()>,
-    level: AtomicU8,
+    level: AtomicI64,
     shutdown: Arc<AtomicBool>,
     stopped: AtomicBool,
     overflow: OverflowStrategy,
@@ -1094,12 +1156,18 @@ impl OTLPHandler {
         let sink_ack_worker = sink_acknowledged.clone();
         let delivery_failed_worker = delivery_failed.clone();
 
+        let flush_timeout = DEFAULT_FLUSH_TIMEOUT;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10).min(flush_timeout))
+            .timeout(flush_timeout)
+            .build();
         let handle = std::thread::spawn(move || {
             let mut buffer = Vec::with_capacity(batch_size);
             let mut last_flush = std::time::Instant::now();
 
             let send = |buffer: &mut Vec<LogRecord>| {
                 Self::send_otlp_batch(
+                    &agent,
                     &url,
                     &headers,
                     &service_name,
@@ -1169,7 +1237,7 @@ impl OTLPHandler {
             drop_rx,
             flush_signal: flush_tx,
             flush_done: done_rx,
-            level: AtomicU8::new(LogLevel::Debug as u8),
+            level: AtomicI64::new(10),
             shutdown,
             stopped: AtomicBool::new(false),
             overflow: config.overflow,
@@ -1226,6 +1294,7 @@ impl OTLPHandler {
     }
 
     fn send_otlp_batch(
+        agent: &ureq::Agent,
         url: &str,
         headers: &HashMap<String, String>,
         service_name: &str,
@@ -1316,7 +1385,9 @@ impl OTLPHandler {
 
         let payload = resource_logs.encode_to_vec();
 
-        let mut request = ureq::post(url).set("Content-Type", "application/x-protobuf");
+        let mut request = agent
+            .post(url)
+            .set("Content-Type", "application/x-protobuf");
         for (key, value) in headers {
             request = request.set(key, value);
         }
@@ -1329,7 +1400,9 @@ impl OTLPHandler {
                 delivery_failed.fetch_add(batch_len, Ordering::Relaxed);
                 if let Some(ref cb) = error_callback {
                     Python::attach(|py| {
-                        let _ = cb.call1(py, (e.to_string(),));
+                        if let Err(error) = cb.call1(py, (e.to_string(),)) {
+                            error.write_unraisable(py, Some(cb.bind(py)));
+                        }
                     });
                 }
             }
@@ -1361,15 +1434,15 @@ impl OTLPHandler {
         )
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u8, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
     }
 }
 
 impl Handler for OTLPHandler {
     fn emit(&self, record: &LogRecord) {
         let level = self.level.load(Ordering::Relaxed);
-        if record.levelno < level as i32 {
+        if record.levelno < level {
             return;
         }
         self.emitted.fetch_add(1, Ordering::Relaxed);
@@ -1410,7 +1483,7 @@ impl Drop for OTLPHandler {
 /// - `get_record_tuples()` - Returns (logger_name, level, message) tuples
 pub struct MemoryHandler {
     records: Arc<parking_lot::Mutex<Vec<LogRecord>>>,
-    level: AtomicU8,
+    level: AtomicI64,
     formatter: parking_lot::Mutex<Option<Arc<dyn Formatter + Send + Sync>>>,
 }
 
@@ -1418,7 +1491,7 @@ impl MemoryHandler {
     pub fn new() -> Self {
         Self {
             records: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            level: AtomicU8::new(LogLevel::Debug as u8),
+            level: AtomicI64::new(10),
             formatter: parking_lot::Mutex::new(None),
         }
     }
@@ -1430,32 +1503,31 @@ impl MemoryHandler {
 
     /// Returns all captured log messages as a single newline-separated string.
     /// Uses the formatter if set, otherwise returns raw messages.
-    pub fn get_text(&self) -> String {
-        let records = self.records.lock();
-        let formatter_guard = self.formatter.lock();
-        records
+    pub fn get_text(&self) -> PyResult<String> {
+        let records = self.get_records();
+        let formatter = self.formatter.lock().clone();
+        Ok(records
             .iter()
             .map(|r| {
-                if let Some(ref fmt) = *formatter_guard {
+                if let Some(ref fmt) = formatter {
                     fmt.format(r)
                 } else {
-                    let mut s = format!("{} {} {}\n", r.name, r.levelname, r.get_message());
+                    let mut s = format!("{} {} {}\n", r.name, r.levelname, r.get_message()?);
                     if let Some(ref exc_text) = r.exc_text {
                         s.push_str(exc_text);
                     }
-                    s
+                    Ok(s)
                 }
             })
-            .collect::<Vec<_>>()
-            .join("")
+            .collect::<PyResult<Vec<_>>>()?
+            .join(""))
     }
 
     /// Returns record tuples in pytest caplog format: (logger_name, level_num, message).
-    pub fn get_record_tuples(&self) -> Vec<(String, i32, String)> {
-        self.records
-            .lock()
+    pub fn get_record_tuples(&self) -> PyResult<Vec<(String, i64, String)>> {
+        self.get_records()
             .iter()
-            .map(|r| (r.name.clone(), r.levelno, r.get_message()))
+            .map(|r| Ok((r.name.clone(), r.levelno, r.get_message()?)))
             .collect()
     }
 
@@ -1464,8 +1536,8 @@ impl MemoryHandler {
         self.records.lock().clear();
     }
 
-    pub fn set_level(&self, level: LogLevel) {
-        self.level.store(level as u8, Ordering::Relaxed);
+    pub fn set_level(&self, level: i64) {
+        self.level.store(level, Ordering::Relaxed);
     }
 
     /// Set a formatter for this handler.
@@ -1476,9 +1548,9 @@ impl MemoryHandler {
 
     /// Format a record using the configured formatter, or return the raw message.
     #[allow(dead_code)]
-    fn format_record(&self, record: &LogRecord) -> String {
-        let guard = self.formatter.lock();
-        if let Some(ref formatter) = *guard {
+    fn format_record(&self, record: &LogRecord) -> PyResult<String> {
+        let formatter = self.formatter.lock().clone();
+        if let Some(ref formatter) = formatter {
             formatter.format(record)
         } else {
             record.get_message()
@@ -1489,7 +1561,7 @@ impl MemoryHandler {
 impl Handler for MemoryHandler {
     fn emit(&self, record: &LogRecord) {
         let level = self.level.load(Ordering::Relaxed);
-        if record.levelno < level as i32 {
+        if record.levelno < level {
             return;
         }
         self.records.lock().push(record.clone());

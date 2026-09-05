@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use once_cell::sync::Lazy;
 
-use crate::core::{get_logger as core_get_logger, get_root_logger, LogLevel};
+use crate::core::{get_logger as core_get_logger, get_root_logger};
 use crate::fast_logger;
 use crate::formatter::PythonFormatter;
 use crate::handler::{FileHandler, HTTPHandler, Handler, OverflowStrategy, RotatingFileHandler};
@@ -113,6 +113,9 @@ fn python_handler_needs_caller(handler: &Bound<PyAny>) -> bool {
 }
 
 /// GLOBAL LOGGER REGISTRY in Rust to keep PyLogger objects alive
+pub static ROUTING_LOGGERS: Lazy<Mutex<HashMap<String, PyLogger>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 pub static PY_LOGGER_KEEP_ALIVE: Lazy<Mutex<HashMap<String, Py<PyLogger>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -145,6 +148,10 @@ pub fn get_logger(
         manager.map(|m| m.clone_ref(py)),
     );
 
+    ROUTING_LOGGERS
+        .lock()
+        .unwrap()
+        .insert(logger_name.to_string(), pylogger.clone());
     let p = Py::new(py, pylogger)?;
     alive.insert(logger_name.to_string(), p.clone_ref(py));
 
@@ -195,7 +202,7 @@ pub fn register_http_handler(
     capacity: Option<usize>,
     batch_size: Option<usize>,
     flush_interval: Option<u64>,
-    level: Option<u32>,
+    level: Option<i64>,
 ) -> PyResult<()> {
     let h = Arc::new(HTTPHandler::new(
         url,
@@ -205,7 +212,7 @@ pub fn register_http_handler(
         flush_interval.unwrap_or(30),
         OverflowStrategy::DropOldest,
     ));
-    h.set_level(LogLevel::from_usize(level.unwrap_or(20) as usize));
+    h.set_level(level.unwrap_or(20));
     push_handler(h);
     Ok(())
 }
@@ -230,13 +237,13 @@ pub fn clear_handlers(py: Python) -> PyResult<()> {
 pub fn register_file_handler(
     _py: Python,
     filename: String,
-    level: Option<u32>,
+    level: Option<i64>,
     format: Option<String>,
     datefmt: Option<String>,
 ) -> PyResult<()> {
     use pyo3::exceptions::PyValueError;
 
-    let log_level = LogLevel::from_usize(level.unwrap_or(10) as usize);
+    let log_level = level.unwrap_or(10);
 
     let handler = FileHandler::new(filename)
         .map_err(|e| PyValueError::new_err(format!("Failed to create file handler: {e}")))?;
@@ -264,9 +271,9 @@ pub fn register_rotating_file_handler(
     filename: String,
     max_bytes: Option<u64>,
     backup_count: Option<u32>,
-    level: Option<u32>,
+    level: Option<i64>,
 ) -> PyResult<()> {
-    let log_level = LogLevel::from_usize(level.unwrap_or(10) as usize);
+    let log_level = level.unwrap_or(10);
 
     let handler = RotatingFileHandler::new(
         filename,
@@ -285,13 +292,13 @@ pub fn register_rotating_file_handler(
 pub fn register_stream_handler(
     _py: Python,
     stream: Option<&Bound<PyAny>>,
-    level: Option<u32>,
+    level: Option<i64>,
     format: Option<String>,
     datefmt: Option<String>,
 ) -> PyResult<()> {
     use pyo3::exceptions::PyValueError;
 
-    let log_level = LogLevel::from_usize(level.unwrap_or(10) as usize);
+    let log_level = level.unwrap_or(10);
 
     // Create formatter if format string is provided
     let formatter: Option<Arc<dyn crate::formatter::Formatter + Send + Sync>> = format.map(|fmt| {
@@ -342,6 +349,23 @@ pub fn register_stream_handler(
     }
 
     Ok(())
+}
+
+#[pyfunction]
+pub fn add_level_name(_py: Python, level: i64, name: &str) -> PyResult<()> {
+    crate::core::register_level_name(level, name);
+    Ok(())
+}
+
+#[pyfunction]
+pub fn set_global_disable(_py: Python, level: i64) -> PyResult<()> {
+    crate::fast_logger::set_global_disable(level);
+    Ok(())
+}
+
+#[pyfunction]
+pub fn get_global_disable(_py: Python) -> PyResult<i64> {
+    Ok(crate::fast_logger::get_global_disable())
 }
 
 /// Extract the Rust `Arc<dyn Handler>` from a handler pyclass (HTTP/OTLP/Memory/File/

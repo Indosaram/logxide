@@ -40,6 +40,9 @@ _nameToLevel = {
 
 def addLevelName(level, levelName):
     """Add a level name - compatibility function"""
+    from . import logxide
+
+    logxide.logging.add_level_name(level, levelName)
     global _levelToName, _nameToLevel
     _levelToName[level] = levelName
     _nameToLevel[levelName.upper()] = level
@@ -58,9 +61,10 @@ def getLevelName(level):
 
 
 def disable(level):
-    """Disable logging below the specified level - compatibility function"""
-    # For compatibility - not fully implemented
-    pass
+    """Disable levels at or below the threshold; zero resets the gate."""
+    from . import logxide
+
+    logxide.logging.set_global_disable(level)
 
 
 def getLoggerClass():

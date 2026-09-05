@@ -3,9 +3,15 @@ Compatibility handlers for LogXide.
 """
 
 import contextlib
+import copy
+import gzip
 import logging
 import logging.handlers
+import os
+import re
+import shutil
 import sys
+import traceback
 
 from . import logxide
 
@@ -49,7 +55,59 @@ def _translatable(fmt):
             getattr(fmt, "fmt", None) or getattr(fmt, "_fmt", None) or "%(message)s"
         )
 
+    # Native tokens stringify values, without Python conversions, precision,
+    # %% escaping, or defaults. Preserve the direct RustFormatter contract and
+    # translate only patterns whose output is identical to stdlib formatting.
+    if getattr(style, "_defaults", None):
+        return (False, None, None)
+    for method in ("formatMessage", "formatTime", "formatException", "formatStack"):
+        if getattr(type(fmt), method) is not getattr(logging.Formatter, method):
+            return (False, None, None)
+        if method in fmt.__dict__:
+            return (False, None, None)
+
+    text_fields = {
+        "name",
+        "levelname",
+        "pathname",
+        "filename",
+        "module",
+        "funcName",
+        "threadName",
+        "processName",
+        "message",
+    }
+    integer_fields = {"levelno", "lineno", "thread", "process"}
+    token = re.compile(r"%\((\w+)\)(-?)(0?)(\d*)([sd])")
+    position = 0
+    while (position := fmt_str.find("%", position)) != -1:
+        match = token.match(fmt_str, position)
+        if match is None:
+            return (False, None, None)
+        field, left, zero, _width, conversion = match.groups()
+        if field in text_fields:
+            if conversion != "s" or zero:
+                return (False, None, None)
+        elif field in integer_fields or (field == "msecs" and conversion == "d"):
+            if zero and (left or conversion == "s"):
+                return (False, None, None)
+        else:
+            # asctime needs stdlib's converter/datefmt and default milliseconds;
+            # arbitrary extra values require Python's conversions.
+            return (False, None, None)
+        position = match.end()
     return (True, fmt_str, getattr(fmt, "datefmt", None))
+
+
+def _formatted_record(handler, record):
+    """Preformat an isolated record, including exception/stack text exactly once."""
+    record = copy.copy(record)
+    record.msg = handler.format(record)
+    record.args = None
+    record.exc_info = None
+    record.exc_text = None
+    record.stack_info = None
+    return record
 
 
 def _prepare_record_for_rust(record, native=False):
@@ -144,17 +202,23 @@ def _prepare_record_for_rust(record, native=False):
 
 class FileHandler(logging.FileHandler):
     def __init__(self, filename, mode="a", encoding=None, delay=False, errors=None):
-        # Initialize inner handler first (before parent creates file handle)
-        self._inner = logxide.FileHandler(filename)
-        self._native = True
-        super().__init__(filename, mode, encoding, delay, errors)
-        # Close parent's file handle since we use Rust handler
-        if hasattr(self, "stream") and self.stream:
-            self.stream.close()
-            self.stream = None
+        self._inner = None
+        self._native = False
+        self._flush_level = logging.ERROR
+        self._error_callback = None
+        native_writer = (
+            mode == "a" and encoding is None and not delay and errors is None
+        )
+        super().__init__(filename, mode, encoding, delay or native_writer, errors)
+        self.delay = delay
+        if native_writer:
+            self._inner = logxide.FileHandler(self.baseFilename)
         self._recompute_native()
 
     def _recompute_native(self):
+        if self._inner is None:
+            self._native = False
+            return
         ok, fmt_str, datefmt = _translatable(self.formatter)
         if ok and not self.filters:
             self._inner.setFormatterSpec(fmt_str, datefmt)
@@ -165,7 +229,8 @@ class FileHandler(logging.FileHandler):
 
     def setLevel(self, level):
         super().setLevel(level)
-        self._inner.setLevel(level)
+        if self._inner is not None:
+            self._inner.setLevel(level)
 
     def setFormatter(self, fmt):
         super().setFormatter(fmt)
@@ -181,60 +246,103 @@ class FileHandler(logging.FileHandler):
 
     def emit(self, record):
         try:
-            if self._native:
+            if self._inner is None:
+                super().emit(copy.copy(record))
+                if record.levelno >= self._flush_level:
+                    self.flush()
+            elif self._native:
                 self._inner.emit(_prepare_record_for_rust(record, native=True))
             else:
-                if self.formatter:
-                    record.msg = self.format(record)
-                    record.args = None
-                self._inner.emit(_prepare_record_for_rust(record))
+                prepared = _formatted_record(self, record)
+                self._inner.emit(_prepare_record_for_rust(prepared))
         except Exception:
             self.handleError(record)
+
+    def handleError(self, record):
+        if self._error_callback is not None:
+            try:
+                _, exc_value, _ = sys.exc_info()
+                self._error_callback(
+                    str(exc_value) if exc_value is not None else "Error during emit"
+                )
+            except Exception:
+                traceback.print_exc()
+        super().handleError(record)
 
     def setFlushLevel(self, level):
         """
         Set the flush level. Records at or above this level trigger immediate flush.
         Default is ERROR (40).
         """
-        self._inner.setFlushLevel(level)
+        if not isinstance(level, int):
+            kind = type(level).__name__
+            msg = (
+                "'str' object cannot be interpreted as an integer"
+                if isinstance(level, str)
+                else f"{kind} object cannot be interpreted as an integer"
+            )
+            raise TypeError(msg)
+        self._flush_level = level
+        if self._inner is not None:
+            self._inner.setFlushLevel(level)
 
     def getFlushLevel(self):
         """
         Get the current flush level.
         """
-        return self._inner.getFlushLevel()
+        if self._inner is not None:
+            return self._inner.getFlushLevel()
+        return self._flush_level
 
     def setErrorCallback(self, callback):
         """
         Set error callback for write failures.
         """
-        self._inner.setErrorCallback(callback)
+        self._error_callback = callback
+        if self._inner is not None:
+            self._inner.setErrorCallback(callback)
 
     def flush(self):
         """Flush the handler."""
-        self._inner.flush()
+        if self._inner is None:
+            super().flush()
+        else:
+            self._inner.flush()
 
 
 class StreamHandler(logging.StreamHandler):
     def __init__(self, stream=None):
-        target = "stdout" if stream is sys.stdout else "stderr"
-        self._inner = logxide.StreamHandler(target)
-        self._native = True
+        self._inner = None
+        self._native = False
+        self._error_callback = None
+        self._native_stream = stream if stream is not None else sys.stderr
+        if stream is None or stream is sys.stdout or stream is sys.stderr:
+            target = "stdout" if stream is sys.stdout else "stderr"
+            self._inner = logxide.StreamHandler(target)
         super().__init__(stream)
         self._recompute_native()
 
     def _recompute_native(self):
+        if self._inner is None:
+            self._native = False
+            return
         ok, fmt_str, datefmt = _translatable(self.formatter)
-        if ok and not self.filters:
+        if ok and not self.filters and self.stream is self._native_stream:
             self._inner.setFormatterSpec(fmt_str, datefmt)
             self._native = True
         else:
             self._inner.setPythonDispatch()
             self._native = False
 
+    def setStream(self, stream):
+        old_stream = super().setStream(stream)
+        self._recompute_native()
+        return old_stream
+
     def setLevel(self, level):
         super().setLevel(level)
-        self._inner.setLevel(level)
+        if self._inner is not None:
+            self._inner.setLevel(level)
 
     def setFormatter(self, fmt):
         super().setFormatter(fmt)
@@ -250,21 +358,31 @@ class StreamHandler(logging.StreamHandler):
 
     def emit(self, record):
         try:
-            if self._native:
+            if self._inner is not None and self._native:
                 self._inner.emit(_prepare_record_for_rust(record, native=True))
             else:
-                if self.formatter:
-                    record.msg = self.format(record)
-                    record.args = None
-                self._inner.emit(_prepare_record_for_rust(record))
+                super().emit(copy.copy(record))
         except Exception:
             self.handleError(record)
+
+    def handleError(self, record):
+        if self._error_callback is not None:
+            try:
+                _, exc_value, _ = sys.exc_info()
+                self._error_callback(
+                    str(exc_value) if exc_value is not None else "Error during emit"
+                )
+            except Exception:
+                traceback.print_exc()
+        super().handleError(record)
 
     def setErrorCallback(self, callback):
         """
         Set error callback for write failures.
         """
-        self._inner.setErrorCallback(callback)
+        self._error_callback = callback
+        if self._inner is not None:
+            self._inner.setErrorCallback(callback)
 
 
 class RotatingFileHandler(logging.handlers.RotatingFileHandler):
@@ -278,17 +396,33 @@ class RotatingFileHandler(logging.handlers.RotatingFileHandler):
         delay=False,
         errors=None,
     ):
-        # Initialize inner handler first (before parent creates file handle)
-        self._inner = logxide.RotatingFileHandler(filename, maxBytes, backupCount)
-        self._native = True
-        super().__init__(filename, mode, maxBytes, backupCount, encoding, delay)
-        # Close parent's file handle since we use Rust handler
-        if hasattr(self, "stream") and self.stream:
-            self.stream.close()
-            self.stream = None
+        self._inner = None
+        self._native = False
+        self._flush_level = logging.ERROR
+        self._error_callback = None
+        native_writer = (
+            mode == "a" and encoding is None and not delay and errors is None
+        )
+        super().__init__(
+            filename,
+            mode,
+            maxBytes,
+            backupCount,
+            encoding,
+            delay or native_writer,
+            errors,
+        )
+        self.delay = delay
+        if native_writer:
+            self._inner = logxide.RotatingFileHandler(
+                self.baseFilename, maxBytes, backupCount
+            )
         self._recompute_native()
 
     def _recompute_native(self):
+        if self._inner is None:
+            self._native = False
+            return
         ok, fmt_str, datefmt = _translatable(self.formatter)
         if ok and not self.filters:
             self._inner.setFormatterSpec(fmt_str, datefmt)
@@ -299,7 +433,8 @@ class RotatingFileHandler(logging.handlers.RotatingFileHandler):
 
     def setLevel(self, level):
         super().setLevel(level)
-        self._inner.setLevel(level)
+        if self._inner is not None:
+            self._inner.setLevel(level)
 
     def setFormatter(self, fmt):
         super().setFormatter(fmt)
@@ -315,38 +450,112 @@ class RotatingFileHandler(logging.handlers.RotatingFileHandler):
 
     def emit(self, record):
         try:
-            if self._native:
+            if self._inner is None:
+                super().emit(copy.copy(record))
+                if record.levelno >= self._flush_level:
+                    self.flush()
+            elif self._native:
                 self._inner.emit(_prepare_record_for_rust(record, native=True))
             else:
-                if self.formatter:
-                    record.msg = self.format(record)
-                    record.args = None
-                self._inner.emit(_prepare_record_for_rust(record))
+                prepared = _formatted_record(self, record)
+                self._inner.emit(_prepare_record_for_rust(prepared))
         except Exception:
             self.handleError(record)
+
+    def handleError(self, record):
+        if self._error_callback is not None:
+            try:
+                _, exc_value, _ = sys.exc_info()
+                self._error_callback(
+                    str(exc_value) if exc_value is not None else "Error during emit"
+                )
+            except Exception:
+                traceback.print_exc()
+        super().handleError(record)
 
     def setFlushLevel(self, level):
         """
         Set the flush level. Records at or above this level trigger immediate flush.
         Default is ERROR (40).
         """
-        self._inner.setFlushLevel(level)
+        if not isinstance(level, int):
+            kind = type(level).__name__
+            msg = (
+                "'str' object cannot be interpreted as an integer"
+                if isinstance(level, str)
+                else f"{kind} object cannot be interpreted as an integer"
+            )
+            raise TypeError(msg)
+        self._flush_level = level
+        if self._inner is not None:
+            self._inner.setFlushLevel(level)
 
     def getFlushLevel(self):
         """
         Get the current flush level.
         """
-        return self._inner.getFlushLevel()
+        if self._inner is not None:
+            return self._inner.getFlushLevel()
+        return self._flush_level
 
     def setErrorCallback(self, callback):
         """
         Set error callback for write failures.
         """
-        self._inner.setErrorCallback(callback)
+        self._error_callback = callback
+        if self._inner is not None:
+            self._inner.setErrorCallback(callback)
 
     def flush(self):
         """Flush the handler."""
-        self._inner.flush()
+        if self._inner is None:
+            super().flush()
+        else:
+            self._inner.flush()
+
+
+class TimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+    """Stdlib timed rotation and retention, with optional synchronous gzip backups."""
+
+    def __init__(
+        self,
+        filename,
+        when="h",
+        interval=1,
+        backupCount=0,
+        encoding=None,
+        delay=False,
+        utc=False,
+        atTime=None,
+        errors=None,
+        *,
+        compress=False,
+    ):
+        super().__init__(
+            filename, when, interval, backupCount, encoding, delay, utc, atTime, errors
+        )
+        if compress:
+            self.namer = self._gzip_name
+            self.rotator = self._gzip_rotate
+
+    @staticmethod
+    def _gzip_name(filename):
+        return filename + ".gz"
+
+    @staticmethod
+    def _gzip_rotate(source, destination):
+        # Like stdlib's default rotator, delay=True may have no source yet.
+        if not os.path.exists(source):
+            return
+        with (
+            open(source, "rb") as original,
+            gzip.GzipFile(destination, "wb") as compressed,
+        ):
+            shutil.copyfileobj(original, compressed)
+        os.remove(source)
+
+    def emit(self, record):
+        super().emit(copy.copy(record))
 
 
 class HTTPHandler(logging.Handler):
@@ -399,9 +608,8 @@ class HTTPHandler(logging.Handler):
     def emit(self, record):
         try:
             if self.formatter:
-                record.msg = self.format(record)
-                record.args = None
-            rust_record = _prepare_record_for_rust(record)
+                record = _formatted_record(self, record)
+            rust_record = _prepare_record_for_rust(record, native=True)
             self._inner.emit(rust_record)
         except Exception:
             self.handleError(record)
@@ -470,9 +678,8 @@ class OTLPHandler(logging.Handler):
     def emit(self, record):
         try:
             if self.formatter:
-                record.msg = self.format(record)
-                record.args = None
-            rust_record = _prepare_record_for_rust(record)
+                record = _formatted_record(self, record)
+            rust_record = _prepare_record_for_rust(record, native=True)
             self._inner.emit(rust_record)
         except Exception:
             self.handleError(record)

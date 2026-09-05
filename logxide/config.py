@@ -50,6 +50,8 @@ def dictConfig(config):
                 handler_config["class"] = "logxide.handlers.StreamHandler"
             elif class_name == "logxide.RotatingFileHandler":
                 handler_config["class"] = "logxide.handlers.RotatingFileHandler"
+            elif class_name == "logxide.TimedRotatingFileHandler":
+                handler_config["class"] = "logxide.handlers.TimedRotatingFileHandler"
             elif class_name == "logxide.HTTPHandler":
                 handler_config["class"] = "logxide.handlers.HTTPHandler"
             elif class_name == "logxide.OTLPHandler":

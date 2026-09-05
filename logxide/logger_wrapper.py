@@ -140,7 +140,11 @@ def _migrate_existing_loggers():
     Discover existing Python loggers and ensure getLogger returns LogXide loggers.
     This handles cases where libraries create loggers before LogXide is configured.
     """
-    import logging as std_logging
+    from .module_system import _patch_logger, _saved_module
+    from .module_system import _std_logging as std_logging
+
+    if _saved_module is None:
+        return
 
     # Access Python's standard logger registry
     if hasattr(std_logging.Logger, "manager") and hasattr(
@@ -151,9 +155,7 @@ def _migrate_existing_loggers():
         # For each existing logger, register it in our tracking registry
         for logger_name, logger_obj in logger_dict.items():
             if isinstance(logger_obj, std_logging.Logger):
-                # Ensure existing loggers use LogXide's root logger
-                logger_obj.handlers.clear()  # Remove any existing handlers
-                logger_obj.propagate = True  # Let messages go to root
+                _patch_logger(logger_obj)
                 _existing_logger_registry[logger_name] = True
 
 
@@ -178,11 +180,6 @@ def getLogger(name=None):
     # Ensure any retrieved logger propagates to the root and has no other handlers
     # logger.handlers.clear() # Handlers are managed by the Rust side now
     # logger.propagate = True # Propagate is handled by Rust side now
-
-    # Apply the current configuration level if available
-    if _current_config["level"] is not None:
-        with contextlib.suppress(AttributeError):
-            logger.setLevel(_current_config["level"])
 
     # Set parent for non-root loggers
     if name and "." in name:

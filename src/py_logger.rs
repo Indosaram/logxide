@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::core::{create_log_record_with_extra, LogLevel, LogRecord, Logger};
+use crate::core::{create_log_record_with_extra, LogRecord, Logger};
 use crate::fast_logger::FastLogger;
 use crate::globals::{
     add_handler_to_registry, remove_handler_from_registry, PyEntry, RustEntry, GLOBAL_PY_HANDLERS,
@@ -20,14 +20,9 @@ use crate::handler::{DispatchMode, Handler};
 /// Check and resolve a log level from either an integer or a string name.
 /// Handles: int passthrough, string lookup (CRITICAL/FATAL/ERROR/WARN/WARNING/INFO/DEBUG/NOTSET).
 /// Raises TypeError for unsupported types, ValueError for unknown level names.
-pub fn check_level(py: Python, level: &Bound<PyAny>) -> PyResult<u32> {
-    // Try int first
-    if let Ok(i) = level.extract::<u32>() {
-        return Ok(i);
-    }
-    // Try i64 for negative or large values, then cast
-    if let Ok(i) = level.extract::<i64>() {
-        return Ok(i as u32);
+pub fn check_level(py: Python, level: &Bound<PyAny>) -> PyResult<i64> {
+    if level.is_instance_of::<pyo3::types::PyInt>() {
+        return level.extract::<i64>();
     }
     // Try string
     if let Ok(s) = level.extract::<String>() {
@@ -44,7 +39,7 @@ pub fn check_level(py: Python, level: &Bound<PyAny>) -> PyResult<u32> {
                 let compat = py.import("logxide.compat_functions")?;
                 let name_to_level = compat.getattr("_nameToLevel")?;
                 match name_to_level.call_method1("get", (upper.as_str(),)) {
-                    Ok(val) if !val.is_none() => val.extract::<u32>(),
+                    Ok(val) if !val.is_none() => val.extract::<i64>(),
                     _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "Unknown level: '{s}'"
                     ))),
@@ -387,6 +382,26 @@ impl PyLogger {
         }
     }
 
+    fn populate_stack_info(
+        py: Python,
+        record: &mut LogRecord,
+        kwargs: Option<&Bound<PyDict>>,
+    ) -> PyResult<()> {
+        let requested = match kwargs {
+            Some(kwargs) => match kwargs.get_item("stack_info")? {
+                Some(value) => value.is_truthy()?,
+                None => false,
+            },
+            None => false,
+        };
+        if requested {
+            let frames = py.import("traceback")?.call_method0("format_stack")?;
+            let stack = "".into_pyobject(py)?.call_method1("join", (frames,))?;
+            record.stack_info = Some(format!("Stack (most recent call last):\n{stack}"));
+        }
+        Ok(())
+    }
+
     /// Populate pathname, filename, lineno, func_name on record via Python frame introspection.
     /// Uses a cached Python helper that returns (filename, funcName, lineno) in one call,
     /// roughly halving the number of cross-language attribute lookups vs walking the frame
@@ -476,22 +491,50 @@ impl PyLogger {
     /// Snapshot the per-logger rust handler arcs, the propagation decision, and whether
     /// every entry is native (so §4 detached dispatch is allowed). Releases every Mutex
     /// guard before returning so nothing is held across a later `py.detach`.
+    fn route(&self) -> (Vec<PyLogger>, bool) {
+        let mut route = vec![self.clone()];
+        let mut name = self.fast_logger.name.to_string();
+        while *route.last().unwrap().propagate.lock().unwrap() {
+            if name == "root" {
+                return (route, true);
+            }
+            name = name
+                .rsplit_once('.')
+                .map_or("root", |(parent, _)| parent)
+                .to_string();
+            let ancestor = crate::globals::ROUTING_LOGGERS
+                .lock()
+                .unwrap()
+                .get(&name)
+                .cloned();
+            if let Some(ancestor) = ancestor {
+                route.push(ancestor);
+            } else if name == "root" {
+                return (route, true);
+            }
+        }
+        let at_root = name == "root";
+        (route, at_root)
+    }
+
     fn dispatch_snapshot(&self) -> (Vec<Arc<dyn Handler + Send + Sync>>, bool, bool, bool) {
+        let (route, dispatch_global) = self.route();
         let (rust_arcs, all_native): (Vec<Arc<dyn Handler + Send + Sync>>, bool) = {
-            let lock = self.rust_dispatch.lock().unwrap();
-            let mut arcs = Vec::with_capacity(lock.len());
+            let mut arcs = Vec::new();
             let mut all_native = true;
-            for e in lock.iter() {
-                if e.wrapper.is_some() && e.arc.dispatch_mode() == DispatchMode::Python {
-                    all_native = false;
+            for logger in &route {
+                for e in logger.rust_dispatch.lock().unwrap().iter() {
+                    if e.wrapper.is_some() && e.arc.dispatch_mode() == DispatchMode::Python {
+                        all_native = false;
+                    }
+                    arcs.push(e.arc.clone());
                 }
-                arcs.push(e.arc.clone());
             }
             (arcs, all_native)
         };
-        let py_dispatch_empty = self.py_dispatch.lock().unwrap().is_empty();
-        let has_local = !rust_arcs.is_empty() || !py_dispatch_empty;
-        let dispatch_global = !has_local || *self.propagate.lock().unwrap();
+        let py_dispatch_empty = route
+            .iter()
+            .all(|logger| logger.py_dispatch.lock().unwrap().is_empty());
         (rust_arcs, dispatch_global, py_dispatch_empty, all_native)
     }
 
@@ -615,24 +658,24 @@ impl PyLogger {
         // a text-sink wrapper flipped to Python mode (custom Formatter / {,$ style / handler
         // filter), in which case its wrapper.handle() runs once in the Python half below.
         let (native_arcs, python_wrappers, dispatch_global, py_dispatch_empty) = {
-            let lock = self.rust_dispatch.lock().unwrap();
-            let mut native_arcs: Vec<Arc<dyn Handler + Send + Sync>> =
-                Vec::with_capacity(lock.len());
+            let (route, dispatch_global) = self.route();
+            let mut native_arcs: Vec<Arc<dyn Handler + Send + Sync>> = Vec::new();
             let mut python_wrappers: Vec<Py<PyAny>> = Vec::new();
             Python::attach(|py| {
-                for e in lock.iter() {
-                    match &e.wrapper {
-                        Some(w) if e.arc.dispatch_mode() == DispatchMode::Python => {
-                            python_wrappers.push(w.clone_ref(py));
+                for logger in &route {
+                    for e in logger.rust_dispatch.lock().unwrap().iter() {
+                        match &e.wrapper {
+                            Some(w) if e.arc.dispatch_mode() == DispatchMode::Python => {
+                                python_wrappers.push(w.clone_ref(py));
+                            }
+                            _ => native_arcs.push(e.arc.clone()),
                         }
-                        _ => native_arcs.push(e.arc.clone()),
                     }
                 }
             });
-            let py_dispatch_empty = self.py_dispatch.lock().unwrap().is_empty();
-            let has_local =
-                !native_arcs.is_empty() || !python_wrappers.is_empty() || !py_dispatch_empty;
-            let dispatch_global = !has_local || *self.propagate.lock().unwrap();
+            let py_dispatch_empty = route
+                .iter()
+                .all(|logger| logger.py_dispatch.lock().unwrap().is_empty());
             (
                 native_arcs,
                 python_wrappers,
@@ -661,32 +704,54 @@ impl PyLogger {
 
         Python::attach(|py| {
             let local_py_handlers: Vec<Py<PyAny>> = {
-                let lock = self.py_dispatch.lock().unwrap();
-                lock.iter().map(|e| e.obj.clone_ref(py)).collect()
+                self.route()
+                    .0
+                    .iter()
+                    .flat_map(|logger| {
+                        logger
+                            .py_dispatch
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|e| e.obj.clone_ref(py))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
             };
 
+            let message = match record.get_message().and_then(|msg| msg.into_py_any(py)) {
+                Ok(message) => message,
+                Err(error) => {
+                    crate::handler::report_error(&format!("message formatting failed: {error}"));
+                    return;
+                }
+            };
             let py_record = match self.makeRecord(
                 py,
                 record.name.clone(),
                 record.levelno,
                 record.pathname.clone(),
                 record.lineno as i32,
-                record
-                    .get_message()
-                    .into_py_any(py)
-                    .expect("Failed to convert getMessage to PyAny")
-                    .into(),
+                message.into(),
                 py.None().into(),
                 exc_info_py.as_ref().map(|e| e.clone_ref(py)),
             ) {
                 Ok(r) => r,
-                Err(_) => {
+                Err(error) => {
+                    crate::handler::report_error(&format!("record conversion failed: {error}"));
                     return;
                 }
             };
 
             if let Some(ref exc_text) = record.exc_text {
                 let _ = py_record.bind(py).setattr("exc_text", exc_text.as_str());
+            }
+
+            if let Some(stack_info) = record.stack_info.as_ref() {
+                if let Err(error) = py_record.bind(py).setattr("stack_info", stack_info) {
+                    crate::handler::report_error(&format!("stack info conversion failed: {error}"));
+                    return;
+                }
             }
 
             if !record.func_name.is_empty() {
@@ -700,12 +765,27 @@ impl PyLogger {
 
             // Python-mode text-sink wrappers (local): one handle() each.
             for wrapper in python_wrappers.iter() {
-                let _ = wrapper.bind(py).call_method1("handle", (&py_record,));
+                if record.levelno
+                    >= wrapper
+                        .bind(py)
+                        .getattr("level")
+                        .and_then(|v| v.extract::<i64>())
+                        .unwrap_or(0)
+                {
+                    let _ = wrapper.bind(py).call_method1("handle", (&py_record,));
+                }
             }
 
             for handler in local_py_handlers.iter() {
                 let b_handler = handler.bind(py);
-                let _ = b_handler.call_method1("handle", (&py_record,));
+                if record.levelno
+                    >= b_handler
+                        .getattr("level")
+                        .and_then(|v| v.extract::<i64>())
+                        .unwrap_or(0)
+                {
+                    let _ = b_handler.call_method1("handle", (&py_record,));
+                }
             }
 
             if dispatch_global {
@@ -715,7 +795,14 @@ impl PyLogger {
                 };
                 for handler in global_py_handlers.iter() {
                     let b_handler = handler.bind(py);
-                    let _ = b_handler.call_method1("handle", (&py_record,));
+                    if record.levelno
+                        >= b_handler
+                            .getattr("level")
+                            .and_then(|v| v.extract::<i64>())
+                            .unwrap_or(0)
+                    {
+                        let _ = b_handler.call_method1("handle", (&py_record,));
+                    }
                 }
             }
         });
@@ -727,8 +814,8 @@ impl PyLogger {
     }
 
     #[getter]
-    fn level(&self) -> PyResult<u32> {
-        Ok(self.fast_logger.get_level() as u32)
+    fn level(&self) -> PyResult<i64> {
+        Ok(self.fast_logger.get_level())
     }
 
     #[getter]
@@ -805,15 +892,14 @@ impl PyLogger {
     }
 
     fn setLevel(&mut self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
-        let level_int = check_level(py, level)?;
-        let level = LogLevel::from_usize(level_int as usize);
+        let level = check_level(py, level)?;
         self.fast_logger.set_level(level);
         self.inner.lock().unwrap().set_level(level);
         crate::fast_logger::propagate_all_effective_levels();
         Ok(())
     }
 
-    fn getEffectiveLevel(&self) -> PyResult<u32> {
+    fn getEffectiveLevel(&self) -> PyResult<i64> {
         Ok(self.fast_logger.get_effective_level())
     }
 
@@ -867,7 +953,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(LogLevel::Debug) {
+        if !self.fast_logger.is_enabled_for(10) {
             return Ok(());
         }
         let extra_fields = self.extract_extra_fields(kwargs);
@@ -875,10 +961,11 @@ impl PyLogger {
         let serialized_args = self.serialize_args(py, args);
         let mut record = create_log_record_with_extra(
             self.fast_logger.name.to_string(),
-            LogLevel::Debug,
+            10,
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, false);
@@ -895,7 +982,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(LogLevel::Info) {
+        if !self.fast_logger.is_enabled_for(20) {
             return Ok(());
         }
         let extra_fields = self.extract_extra_fields(kwargs);
@@ -903,10 +990,11 @@ impl PyLogger {
         let serialized_args = self.serialize_args(py, args);
         let mut record = create_log_record_with_extra(
             self.fast_logger.name.to_string(),
-            LogLevel::Info,
+            20,
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, false);
@@ -923,7 +1011,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(LogLevel::Warning) {
+        if !self.fast_logger.is_enabled_for(30) {
             return Ok(());
         }
         let extra_fields = self.extract_extra_fields(kwargs);
@@ -931,10 +1019,11 @@ impl PyLogger {
         let serialized_args = self.serialize_args(py, args);
         let mut record = create_log_record_with_extra(
             self.fast_logger.name.to_string(),
-            LogLevel::Warning,
+            30,
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, false);
@@ -951,7 +1040,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(LogLevel::Error) {
+        if !self.fast_logger.is_enabled_for(40) {
             return Ok(());
         }
         let extra_fields = self.extract_extra_fields(kwargs);
@@ -959,10 +1048,11 @@ impl PyLogger {
         let serialized_args = self.serialize_args(py, args);
         let mut record = create_log_record_with_extra(
             self.fast_logger.name.to_string(),
-            LogLevel::Error,
+            40,
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, false);
@@ -979,7 +1069,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(LogLevel::Critical) {
+        if !self.fast_logger.is_enabled_for(50) {
             return Ok(());
         }
         let extra_fields = self.extract_extra_fields(kwargs);
@@ -987,10 +1077,11 @@ impl PyLogger {
         let serialized_args = self.serialize_args(py, args);
         let mut record = create_log_record_with_extra(
             self.fast_logger.name.to_string(),
-            LogLevel::Critical,
+            50,
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, false);
@@ -1007,7 +1098,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(LogLevel::Error) {
+        if !self.fast_logger.is_enabled_for(40) {
             return Ok(());
         }
         let extra_fields = self.extract_extra_fields(kwargs);
@@ -1015,10 +1106,11 @@ impl PyLogger {
         let serialized_args = self.serialize_args(py, args);
         let mut record = create_log_record_with_extra(
             self.fast_logger.name.to_string(),
-            LogLevel::Error,
+            40,
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, true);
@@ -1031,12 +1123,12 @@ impl PyLogger {
     fn log(
         &self,
         py: Python,
-        level: u32,
+        level: i64,
         msg: Py<PyAny>,
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        let log_level = LogLevel::from_usize(level as usize);
+        let log_level = level;
         if !self.fast_logger.is_enabled_for(log_level) {
             return Ok(());
         }
@@ -1049,6 +1141,7 @@ impl PyLogger {
             msg_str,
             extra_fields,
         );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
         PyLogger::populate_caller_info(py, &mut record);
         record.args = serialized_args;
         record.exc_text = self.extract_exc_info_text(py, kwargs, false);
@@ -1062,7 +1155,7 @@ impl PyLogger {
         &self,
         py: Python,
         name: String,
-        level: i32,
+        level: i64,
         fn_: String,
         lno: i32,
         msg: Py<PyAny>,
@@ -1118,9 +1211,7 @@ impl PyLogger {
     }
 
     #[pyo3(signature = (level))]
-    fn isEnabledFor(&self, level: u32) -> PyResult<bool> {
-        Ok(self
-            .fast_logger
-            .is_enabled_for(LogLevel::from_usize(level as usize)))
+    fn isEnabledFor(&self, level: i64) -> PyResult<bool> {
+        Ok(self.fast_logger.is_enabled_for(level))
     }
 }
