@@ -13,6 +13,8 @@ threads. These tests lock:
 import threading
 import time
 
+from conftest import _run_workers
+
 from logxide import handlers
 from logxide import logxide as _ext
 
@@ -36,21 +38,16 @@ def test_detached_path_delivers_all_records_under_concurrency(tmp_path):
 
     n_threads = 8
     per_thread = 3000
-    barrier = threading.Barrier(n_threads)
+    barrier = threading.Barrier(n_threads, timeout=5)
 
     def work():
         barrier.wait()
         for _ in range(per_thread):
             logger.info("no-arg-record")  # eligible: no filters, no python handlers
 
-    threads = [threading.Thread(target=work) for _ in range(n_threads)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    _run_workers([work] * n_threads, timeout_seconds=15)
 
     handler.flush()
-    time.sleep(0.3)
 
     emitted = n_threads * per_thread
     delivered = _count_lines(str(log_file))
@@ -64,22 +61,17 @@ def test_detached_path_scaling_probe(tmp_path):
         logger = _rust_logger(f"gil.detached.scale.{n_threads}")
         logger.addHandler(handler)
 
-        barrier = threading.Barrier(n_threads)
+        barrier = threading.Barrier(n_threads, timeout=5)
 
         def work():
             barrier.wait()
             for _ in range(per_thread):
                 logger.info("scale")
 
-        threads = [threading.Thread(target=work) for _ in range(n_threads)]
         start = time.perf_counter()
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        _run_workers([work] * n_threads, timeout_seconds=15)
         elapsed = time.perf_counter() - start
         handler.flush()
-        time.sleep(0.2)
 
         total = n_threads * per_thread
         delivered = _count_lines(str(log_file))
@@ -123,7 +115,6 @@ def test_ineligible_path_runs_filter_for_every_record(tmp_path):
         logger.info(f"secret-{i}")
 
     handler.flush()
-    time.sleep(0.2)
 
     # Filter must have been invoked for every record (ineligible => fully-attached path).
     assert len(calls) == n, f"filter ran {len(calls)} times, expected {n}"

@@ -66,6 +66,7 @@ if not settings.configured:
             }
         ],
         USE_TZ=True,
+        LOGGING_CONFIG="logxide.config.dictConfig",
         # LogXide logging configuration
         LOGGING={
             "version": 1,
@@ -186,10 +187,11 @@ class LogXideRequestMiddleware(MiddlewareMixin):
         """Log incoming request."""
         request._start_time = time.time()
         request._client_ip = self.get_client_ip(request)
+        user = getattr(request, "user", None)
 
         request_logger.info(
             f"{request.method} {request.path} - "
-            f"User: {getattr(request.user, 'username', 'anonymous')} - "
+            f"User: {getattr(user, 'username', 'anonymous')} - "
             f"IP: {request._client_ip}"
         )
 

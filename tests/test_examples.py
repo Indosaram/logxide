@@ -1,335 +1,193 @@
 #!/usr/bin/env python3
-"""
-Comprehensive test suite for all LogXide integration examples.
+"""Execute shipped examples in bounded processes without public services."""
 
-This script tests that all integration examples can be imported and basic
-functionality works correctly without starting servers.
-"""
-
-import importlib.util
+import os
+import subprocess
 import sys
-import traceback
+import textwrap
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-# Add the logxide directory to the Python path
-sys.path.insert(0, str(Path(__file__).parent))
+import pytest
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
-def _test_example_import(example_name, example_path):
-    """Test that an example can be imported successfully."""
-    print(f"Testing {example_name}...")
-
-    try:
-        # Load the module
-        module_name = example_path.stem
-        spec = importlib.util.spec_from_file_location(module_name, example_path)
-        if spec is None:
-            print(f"✗ {example_name} - Could not load module spec")
-            return False
-
-        module = importlib.util.module_from_spec(spec)
-
-        # Add to sys.modules to avoid import issues
-        sys.modules[module_name] = module
-
-        try:
-            spec.loader.exec_module(module)
-            print(f"✓ {example_name} - Import successful")
-            return True
-        finally:
-            # Clean up
-            if module_name in sys.modules:
-                del sys.modules[module_name]
-
-    except Exception as e:
-        print(f"✗ {example_name} - Import failed: {str(e)}")
-        if "verbose" in sys.argv:
-            traceback.print_exc()
-        return False
+def _run_example(name, scenario="", *, setup="", main=False):
+    """Isolate auto-install, framework registries, and database files from pytest."""
+    path = EXAMPLES / f"{name}.py"
+    code = (
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        + textwrap.dedent(setup)
+        + f"\nspec = importlib.util.spec_from_file_location({name!r}, {str(path)!r})\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        + ("module.main()\n" if main else "")
+        + textwrap.dedent(scenario)
+        + "\nfrom logxide import logging\nlogging.flush()\n"
+    )
+    with TemporaryDirectory(prefix="logxide-example-") as directory:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("SENTRY_DSN", "PYTEST_CURRENT_TEST")
+        }
+        env["DATABASE_URL"] = f"sqlite:///{directory}/example.db"
+        # The examples test SQL/logging integration, not SQLAlchemy's optional C ABI.
+        env["DISABLE_SQLALCHEMY_CEXT_RUNTIME"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            cwd=directory,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    assert result.returncode == 0, (
+        f"{name} exited {result.returncode}\n{result.stdout}\n{result.stderr}"
+    )
+    print(f"example={path.name} exit={result.returncode}")
 
 
 def test_logxide_basic():
-    """Test basic LogXide functionality."""
-    print("Testing LogXide basic functionality...")
-
-    try:
-        # Use auto-install pattern
-        from logxide import logging
-
-        # Configure logging
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        )
-
-        # Test basic logging
-        logger = logging.getLogger("test")
-        logger.info("Basic LogXide test")
-        logger.warning("Warning message")
-        logger.error("Error message")
-
-        # Test flush
-        logging.flush()
-
-        print("✓ LogXide basic functionality - Success")
-        return True
-
-    except Exception as e:
-        print(f"✗ LogXide basic functionality - Failed: {str(e)}")
-        return False
+    _run_example("basic_usage", main=True)
 
 
 def test_flask_integration():
-    """Test Flask integration without starting server."""
-    print("Testing Flask integration...")
-
-    try:
-        # Use auto-install pattern
+    _run_example(
+        "flask_integration",
+        setup="""
         from flask import Flask
-
-        from logxide import logging
-
-        app = Flask(__name__)
-
-        # Configure logging
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        )
-
-        logger = logging.getLogger("flask.test")
-
-        @app.route("/")
-        def hello():
-            logger.info("Test endpoint accessed")
-            return {"message": "Flask + LogXide test successful"}
-
-        # Test that route was registered
-        with app.test_client() as client:
-            response = client.get("/")
-            assert response.status_code == 200
-
-        logger.info("Flask integration test completed")
-        logging.flush()
-
-        print("✓ Flask integration - Success")
-        return True
-
-    except Exception as e:
-        print(f"✗ Flask integration - Failed: {str(e)}")
-        return False
+        # Configure only the filesystem boundary before creating the shipped app.
+        Flask.auto_find_instance_path = lambda self: str(Path.cwd() / 'instance')
+        """,
+        scenario="""
+        module.init_db()
+        try:
+            with module.app.test_client() as client:
+                assert client.get('/').status_code == 200
+                response = client.get('/users')
+                assert response.status_code == 200
+                assert response.json['count'] == 3
+                assert client.get('/missing').status_code == 404
+                response = client.get('/performance-test?count=1000')
+                assert response.status_code == 200
+                assert response.json['messages'] == 1000
+        finally:
+            with module.app.app_context():
+                module.db.session.remove()
+                module.db.engine.dispose()
+        """,
+    )
 
 
 def test_django_integration():
-    """Test Django integration without starting server."""
-    print("Testing Django integration...")
-
-    try:
-        # Use auto-install pattern
-        import django
-        from django.conf import settings
-
-        from logxide import logging
-
-        # Configure Django settings
-        if not settings.configured:
-            settings.configure(
-                DEBUG=True,
-                SECRET_KEY="test-key-for-integration-test",
-                DATABASES={
-                    "default": {
-                        "ENGINE": "django.db.backends.sqlite3",
-                        "NAME": ":memory:",
-                    }
-                },
-                INSTALLED_APPS=[
-                    "django.contrib.auth",
-                    "django.contrib.contenttypes",
-                ],
-                USE_TZ=True,
-            )
-
-        django.setup()
-
-        # Test logging
-        logger = logging.getLogger("django.test")
-        logger.info("Django integration test")
-
-        # Test that Django is working
+    _run_example(
+        "django_integration",
+        scenario="""
         from django.contrib.auth.models import User
-
+        from django.db import connection, connections
+        from django.test import Client, override_settings
         assert User is not None
-
-        logging.flush()
-
-        print("✓ Django integration - Success")
-        return True
-
-    except Exception as e:
-        print(f"✗ Django integration - Failed: {str(e)}")
-        return False
+        try:
+            with connection.schema_editor() as editor:
+                editor.create_model(module.ApiLog)
+                editor.create_model(module.User)
+            with override_settings(ALLOWED_HOSTS=['testserver']):
+                client = Client()
+                assert client.get('/').status_code == 200
+                response = client.get('/health/')
+                assert response.status_code == 200
+                assert response.json()['database'] == 'healthy'
+                response = client.get('/users/')
+                assert response.status_code == 200
+                assert response.json()['count'] == 0
+        finally:
+            connections.close_all()
+        """,
+    )
 
 
 def test_fastapi_integration():
-    """Test FastAPI integration without starting server."""
-    print("Testing FastAPI integration...")
-
-    try:
-        # Use auto-install pattern
-        from fastapi import FastAPI
+    _run_example(
+        "fastapi_demo",
+        scenario="""
         from fastapi.testclient import TestClient
-
-        from logxide import logging
-
-        app = FastAPI()
-
-        # Configure logging
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        )
-
-        logger = logging.getLogger("fastapi.test")
-
-        @app.get("/")
-        async def root():
-            logger.info("Test endpoint accessed")
-            return {"message": "FastAPI + LogXide test successful"}
-
-        # Test with test client
-        client = TestClient(app)
-        response = client.get("/")
-        assert response.status_code == 200
-
-        logger.info("FastAPI integration test completed")
-        logging.flush()
-
-        print("✓ FastAPI integration - Success")
-        return True
-
-    except Exception as e:
-        print(f"✗ FastAPI integration - Failed: {str(e)}")
-        return False
+        with TestClient(module.app) as client:
+            assert client.get('/').status_code == 200
+            response = client.get('/health')
+            assert response.status_code == 200
+            assert response.json()['status'] == 'healthy'
+            assert client.get('/levels').status_code == 200
+            response = client.get('/error')
+            assert response.status_code == 500
+            assert response.json()['logged'] is True
+        """,
+    )
 
 
 def test_performance():
-    """Test LogXide performance."""
-    print("Testing LogXide performance...")
-
-    try:
-        # Use auto-install pattern
+    _run_example(
+        "fastapi_demo",
+        scenario="""
         import time
+        from fastapi.testclient import TestClient
+        with TestClient(module.app) as client:
+            start = time.monotonic()
+            response = client.get('/performance?count=1000')
+            assert response.status_code == 200
+            assert response.json()['messages'] == 1000
+            assert time.monotonic() - start < 5
+        """,
+    )
 
-        from logxide import logging
 
-        # Configure logging
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+def test_fastapi_advanced_example():
+    _run_example(
+        "fastapi_advanced",
+        scenario="""
+        from fastapi.testclient import TestClient
+        # Exercise bounded routes, not the demo's endless metrics task.
+        module.Base.metadata.create_all(module.engine)
+        client = TestClient(module.app)
+        try:
+            assert client.get('/').status_code == 200
+            response = client.get('/users')
+            assert response.status_code == 200
+            assert response.json() == []
+            assert client.get('/users/999').status_code == 404
+        finally:
+            client.close()
+            module.engine.dispose()
+        """,
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "flask_integration",
+        "django_integration",
+        "fastapi_demo",
+        "fastapi_advanced",
+        "third_party_integration",
+    ],
+)
+def test_example_import(name):
+    # Importing third_party_integration does not run its external HTTP demo.
+    setup = ""
+    if name == "flask_integration":
+        setup = (
+            "from flask import Flask\n"
+            "Flask.auto_find_instance_path = lambda self: str(Path.cwd() / 'instance')\n"
         )
-
-        logger = logging.getLogger("performance.test")
-
-        # Test high-volume logging
-        start_time = time.time()
-
-        for i in range(1000):
-            logger.info(f"Performance test message {i}")
-
-        queue_time = time.time() - start_time
-
-        # Flush and measure total time
-        logging.flush()
-        total_time = time.time() - start_time
-
-        print(f"   Queued 1000 messages in {queue_time:.3f}s")
-        print(f"   Total processing time: {total_time:.3f}s")
-        print(f"   Messages per second: {1000 / total_time:.0f}")
-
-        # Verify performance is reasonable
-        assert total_time < 5.0, f"Performance test too slow: {total_time:.3f}s"
-
-        # Clean up handlers to prevent leftover messages
-        root = logging.getLogger()
-        if hasattr(root, "handlers"):
-            for handler in list(root.handlers):
-                try:
-                    if hasattr(handler, "close"):
-                        handler.close()
-                except:
-                    pass
-            root.handlers.clear()
-
-        print("✓ LogXide performance - Success")
-        return True
-
-    except Exception as e:
-        print(f"✗ LogXide performance - Failed: {str(e)}")
-        return False
+    _run_example(name, setup=setup)
 
 
 def main():
-    """Run all integration tests."""
-    print("Running LogXide integration example tests...\n")
-
-    # Test basic functionality first
-    tests = [
-        ("LogXide Basic", test_logxide_basic),
-        ("Flask Integration", test_flask_integration),
-        ("Django Integration", test_django_integration),
-        ("FastAPI Integration", test_fastapi_integration),
-        ("Performance", test_performance),
-    ]
-
-    # Test example imports
-    examples_dir = Path(__file__).parent / "examples"
-    example_files = [
-        ("Flask Integration Example", examples_dir / "flask_integration.py"),
-        ("Django Integration Example", examples_dir / "django_integration.py"),
-        ("FastAPI Demo Example", examples_dir / "fastapi_demo.py"),
-        ("FastAPI Advanced Example", examples_dir / "fastapi_advanced.py"),
-        ("Third Party Integration", examples_dir / "third_party_integration.py"),
-    ]
-
-    passed = 0
-    failed = 0
-
-    # Run functional tests
-    for test_name, test_func in tests:
-        try:
-            if test_func():
-                passed += 1
-            else:
-                failed += 1
-        except Exception as e:
-            print(f"✗ {test_name} - Exception: {str(e)}")
-            failed += 1
-        print()
-
-    # Run example import tests
-    for example_name, example_path in example_files:
-        if example_path.exists():
-            if _test_example_import(example_name, example_path):
-                passed += 1
-            else:
-                failed += 1
-        else:
-            print(f"✗ {example_name} - File not found: {example_path}")
-            failed += 1
-        print()
-
-    print("Integration test results:")
-    print(f"  Passed: {passed}")
-    print(f"  Failed: {failed}")
-    print(f"  Total:  {passed + failed}")
-
-    if failed == 0:
-        print("\n🎉 All integration tests passed!")
-        print("✅ All LogXide integration examples work correctly!")
-        return 0
-    else:
-        print(f"\n❌ {failed} test(s) failed")
-        return 1
+    return pytest.main([str(Path(__file__).resolve()), "--no-cov", "-q"])
 
 
 if __name__ == "__main__":

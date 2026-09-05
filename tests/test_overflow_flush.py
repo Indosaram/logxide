@@ -1,240 +1,320 @@
-"""
-Regression tests locking design §6 criterion 2 (overflow + flush accounting) and
-criterion 3 (GIL-free default HTTP delivery), plus worker teardown.
+"""Overflow accounting, exact drain signals, GIL-free HTTP delivery and teardown."""
 
-These drive the raw Rust HTTPHandler (logxide.RustHTTPHandler) directly so record
-accounting is exact: emit() increments `emitted`, the worker increments
-`sink_acknowledged`/`delivery_failed`, and overflow increments `queue_dropped`.
-
-Note on Block + local sinks: Phase 2's Block strategy blocks inside emit() while the
-GIL is held (a fully GIL-safe Block is Phase 4's detached path). A local *Python* HTTP
-sink needs that same GIL to answer requests, so a small-capacity Block against a local
-thread-sink would deadlock by construction. Block tests therefore size capacity so
-emit() never blocks, and the GIL-free criterion uses an out-of-process sink whose GIL
-is independent of the producer's.
-"""
-
+import ctypes
+import ctypes.util
 import json
-import multiprocessing as mp
-import queue
+import os
+import subprocess
+import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from conftest import _run_workers, local_http_sink
 
 import logxide
-from logxide import LogRecord, RustHTTPHandler
-
-
-def _make_server(delay=0.0):
-    received = []
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"
-
-        def do_POST(self):
-            if delay:
-                time.sleep(delay)
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
-            try:
-                for rec in json.loads(body.decode("utf-8")):
-                    received.append(rec)
-            except (json.JSONDecodeError, TypeError):
-                pass
-            self.send_response(200)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, port, received
-
-
-def _subprocess_sink(port_queue):
-    """HTTP sink running in a separate process (its own, independent GIL)."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"
-
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(length)
-            self.send_response(200)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port_queue.put(server.server_address[1])
-    server.serve_forever()
+from logxide import LogRecord, RustHTTPHandler, logging
 
 
 def _record(i):
-    return LogRecord(
-        name="overflow.test",
-        levelno=20,
-        pathname="test.py",
-        lineno=i,
-        msg=f"message-{i}",
-    )
+    return LogRecord("overflow.test", 20, "test.py", i, f"message-{i}")
 
 
 @pytest.mark.parametrize("overflow", ["drop_newest", "drop_oldest", "block"])
 def test_overflow_accounting_identity(overflow):
-    server, port, _received = _make_server(delay=0.05)
-    try:
-        # Block blocks in emit() while holding the GIL (Phase 2); size capacity so it
-        # never blocks against the local Python sink. Drop strategies stay small so the
-        # slow sink forces real overflow.
-        capacity = 100000 if overflow == "block" else 2
+    release = threading.Event()
+    with local_http_sink(release=release) as sink:
         handler = RustHTTPHandler(
-            f"http://127.0.0.1:{port}",
-            capacity=capacity,
+            sink.url,
+            capacity=100000 if overflow == "block" else 2,
             batch_size=1,
             flush_interval=3600,
             overflow=overflow,
         )
-        n = 30
-        for i in range(n):
-            handler.emit(_record(i))
-
-        handler.flush()
-        metrics = handler.get_metrics()
-
-        assert metrics["emitted"] == n, metrics
-        assert (
-            metrics["sink_acknowledged"]
-            + metrics["queue_dropped"]
-            + metrics["delivery_failed"]
-            == metrics["emitted"]
-        ), metrics
-        assert metrics["in_flight"] == 0, metrics
-
-        if overflow == "block":
-            assert metrics["queue_dropped"] == 0, metrics
-
-        handler.shutdown()
-    finally:
-        server.shutdown()
+        try:
+            # The first response is held until all producers finish, forcing overflow
+            # deterministically; Block has enough capacity not to deadlock the GIL.
+            handler.emit(_record(0))
+            sink.received.get(timeout=5)
+            n = 30
+            for i in range(1, n):
+                handler.emit(_record(i))
+            release.set()
+            _run_workers([handler.flush])
+            metrics = handler.get_metrics()
+            assert metrics["emitted"] == n, metrics
+            assert (
+                metrics["sink_acknowledged"]
+                + metrics["queue_dropped"]
+                + metrics["delivery_failed"]
+            ) == metrics["emitted"], metrics
+            assert metrics["in_flight"] == 0, metrics
+            if overflow == "block":
+                assert metrics["queue_dropped"] == 0, metrics
+            else:
+                assert metrics["queue_dropped"] > 0, metrics
+            assert metrics["delivery_failed"] == 0, metrics
+        finally:
+            release.set()
+            handler.shutdown()
 
 
 def test_flush_drains_all_records():
-    server, port, received = _make_server(delay=0.0)
-    try:
+    with local_http_sink() as sink:
         handler = RustHTTPHandler(
-            f"http://127.0.0.1:{port}",
+            sink.url,
             capacity=100000,
             batch_size=1,
             flush_interval=3600,
             overflow="block",
         )
-        n = 200
-        for i in range(n):
-            handler.emit(_record(i))
-
-        handler.flush()
-        metrics = handler.get_metrics()
-
-        assert metrics["emitted"] == n, metrics
-        assert metrics["in_flight"] == 0, metrics
-        assert metrics["sink_acknowledged"] == n, metrics
-        # Drain guarantees every enqueued record was delivered before flush returned.
-        assert len(received) == n, f"sink received {len(received)} of {n}"
-
-        handler.shutdown()
-    finally:
-        server.shutdown()
+        try:
+            n = 200
+            for i in range(n):
+                handler.emit(_record(i))
+            _run_workers([handler.flush])
+            metrics = handler.get_metrics()
+            assert metrics["emitted"] == n, metrics
+            assert metrics["in_flight"] == 0, metrics
+            assert metrics["sink_acknowledged"] == n, metrics
+            received = [json.loads(sink.received.get_nowait()[0])[0] for _ in range(n)]
+            assert len(received) == n
+            assert {record["msg"] for record in received} == {
+                f"message-{i}" for i in range(n)
+            }
+            assert sink.received.empty()
+        finally:
+            handler.shutdown()
 
 
 def test_default_http_delivery_is_gil_free():
-    ctx = mp.get_context("spawn")
-    port_queue = ctx.Queue()
-    proc = ctx.Process(target=_subprocess_sink, args=(port_queue,), daemon=True)
-    proc.start()
-    try:
+    # PyDLL deliberately retains the producer GIL. A single native poll syscall
+    # waits on the exact delivery pipe (not a Python metric-polling loop). A worker
+    # needing the GIL cannot satisfy it; the independent sink signals after all POSTs.
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        k32 = ctypes.PyDLL("kernel32")
+        k32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        gate_name = f"logxide_gate_{os.getpid()}_{time.time_ns()}"
+        done_name = f"logxide_done_{os.getpid()}_{time.time_ns()}"
+        gate_event = k32.CreateEventW(None, False, False, gate_name)
+        done_event = k32.CreateEventW(None, False, False, done_name)
+        assert gate_event and done_event, "Failed to create Win32 events"
+
+        code_win = """
+import ctypes, sys
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+k32 = ctypes.WinDLL('kernel32')
+k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+k32.OpenEventW.restype = wintypes.HANDLE
+k32.SetEvent.argtypes = [wintypes.HANDLE]
+k32.SetEvent.restype = wintypes.BOOL
+k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+k32.WaitForSingleObject.restype = wintypes.DWORD
+k32.CloseHandle.argtypes = [wintypes.HANDLE]
+k32.CloseHandle.restype = wintypes.BOOL
+
+EVENT_ALL_ACCESS = 0x1F0003
+gate = k32.OpenEventW(EVENT_ALL_ACCESS, False, sys.argv[1])
+done = k32.OpenEventW(EVENT_ALL_ACCESS, False, sys.argv[2])
+
+class Sink(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.connection.settimeout(5)
+        self.rfile.read(int(self.headers['Content-Length']))
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+
+with HTTPServer(('127.0.0.1', 0), Sink) as server:
+    server.timeout = 5
+    print(server.server_port, flush=True)
+    assert k32.WaitForSingleObject(gate, 5000) == 0, 'Child timed out waiting for gate'
+    for _ in range(50):
+        server.handle_request()
+    assert k32.SetEvent(done), 'Child failed to signal done'
+    k32.CloseHandle(gate)
+    k32.CloseHandle(done)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", code_win, gate_name, done_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        handler = None
         try:
-            # spawn re-imports the module (incl. logxide) in the child; cold CI
-            # runners (Windows / older Python) can be slow, so allow ample time.
-            port = port_queue.get(timeout=60)
-        except queue.Empty:
-            pytest.skip("out-of-process HTTP sink did not start on this runner")
-        handler = RustHTTPHandler(
-            f"http://127.0.0.1:{port}",
-            capacity=100000,
-            batch_size=1,
-            flush_interval=3600,
-            overflow="block",
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            stream = proc.stdout
+            ready = []
+            _run_workers([lambda: ready.append(stream.readline())])
+            port_line = ready[0]
+            assert port_line, "out-of-process HTTP sink did not announce its port"
+            port = int(port_line.strip())
+            handler = RustHTTPHandler(
+                f"http://127.0.0.1:{port}",
+                capacity=100000,
+                batch_size=1,
+                flush_interval=3600,
+                overflow="block",
+            )
+            for i in range(50):
+                handler.emit(_record(i))
+
+            previous_interval = sys.getswitchinterval()
+            try:
+                sys.setswitchinterval(60)
+                assert k32.SetEvent(gate_event), "Failed to signal gate event"
+                assert k32.WaitForSingleObject(done_event, 5000) == 0, (
+                    "HTTP delivery could not complete with the producer GIL held"
+                )
+            finally:
+                sys.setswitchinterval(previous_interval)
+
+            handler.flush()
+            assert handler.get_metrics()["sink_acknowledged"] == 50
+            stdout, stderr = proc.communicate(timeout=5)
+            assert proc.returncode == 0, (stdout, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+            k32.CloseHandle(gate_event)
+            k32.CloseHandle(done_event)
+            if handler is not None:
+                handler.shutdown()
+    else:
+        gate_read, gate_write = os.pipe()
+        done_read, done_write = os.pipe()
+        code = """
+import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Sink(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.connection.settimeout(5)
+        self.rfile.read(int(self.headers['Content-Length']))
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+with HTTPServer(('127.0.0.1', 0), Sink) as server:
+    server.timeout = 5
+    print(server.server_port, flush=True)
+    assert os.read(int(sys.argv[1]), 1) == b'!'
+    for _ in range(50):
+        server.handle_request()
+    os.write(int(sys.argv[2]), b'!')
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", code, str(gate_read), str(done_write)],
+            pass_fds=(gate_read, done_write),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        n = 50
-        for i in range(n):
-            handler.emit(_record(i))
+        os.close(gate_read)
+        os.close(done_write)
+        handler = None
+        try:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            stream = proc.stdout
+            ready = []
+            _run_workers([lambda: ready.append(stream.readline())])
+            port_line = ready[0]
+            assert port_line, "out-of-process HTTP sink did not announce its port"
+            port = int(port_line.decode().strip())
+            handler = RustHTTPHandler(
+                f"http://127.0.0.1:{port}",
+                capacity=100000,
+                batch_size=1,
+                flush_interval=3600,
+                overflow="block",
+            )
+            for i in range(50):
+                handler.emit(_record(i))
 
-        # Hold the GIL in a tight pure-Python loop (no sleep => GIL never released).
-        # The sink lives in another process with its own GIL, so if the worker's default
-        # serialization + POST are GIL-free, deliveries land while this loop runs.
-        total = 0
-        deadline = time.perf_counter() + 1.0
-        while time.perf_counter() < deadline:
-            total += 1
+            class PollFD(ctypes.Structure):
+                _fields_ = [
+                    ("fd", ctypes.c_int),
+                    ("events", ctypes.c_short),
+                    ("revents", ctypes.c_short),
+                ]
 
-        metrics = handler.get_metrics()
-        assert metrics["sink_acknowledged"] > 0, (
-            f"worker made no progress while the producer GIL was held: {metrics}"
-        )
-
-        handler.shutdown()
-    finally:
-        proc.terminate()
-        proc.join(timeout=5)
+            libc_name = ctypes.util.find_library("c")
+            libc = ctypes.PyDLL(libc_name) if libc_name else ctypes.PyDLL(None)
+            libc.write.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+            libc.write.restype = ctypes.c_ssize_t
+            libc.poll.argtypes = [ctypes.POINTER(PollFD), ctypes.c_uint, ctypes.c_int]
+            libc.poll.restype = ctypes.c_int
+            signal = PollFD(done_read, 1, 0)  # POLLIN: exact receiver-completion signal
+            previous_interval = sys.getswitchinterval()
+            try:
+                sys.setswitchinterval(60)
+                assert libc.write(gate_write, b"!", 1) == 1
+                assert libc.poll(ctypes.byref(signal), 1, 5000) == 1, (
+                    "HTTP delivery could not complete with the producer GIL held"
+                )
+            finally:
+                sys.setswitchinterval(previous_interval)
+            assert os.read(done_read, 1) == b"!"
+            handler.flush()
+            assert handler.get_metrics()["sink_acknowledged"] == 50
+            stdout, stderr = proc.communicate(timeout=5)
+            assert proc.returncode == 0, (stdout, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+            os.close(gate_write)
+            os.close(done_read)
+            if handler is not None:
+                handler.shutdown()
 
 
 def test_worker_shutdown_joins_promptly():
-    server, port, _received = _make_server(delay=0.0)
-    try:
+    with local_http_sink() as sink:
         handler = RustHTTPHandler(
-            f"http://127.0.0.1:{port}",
+            sink.url,
             capacity=100000,
             batch_size=1,
             flush_interval=3600,
             overflow="block",
         )
-        for i in range(10):
-            handler.emit(_record(i))
-
-        start = time.perf_counter()
-        handler.shutdown()  # drains + sets flag + joins the worker thread
-        elapsed = time.perf_counter() - start
-
-        # shutdown() returning at all proves the join completed (a live worker would
-        # otherwise block forever; Rust worker threads are not visible to
-        # threading.active_count()). Bound it well under the pytest timeout.
-        assert elapsed < 10.0, f"shutdown took {elapsed:.2f}s"
-
-        metrics = handler.get_metrics()
-        assert metrics["in_flight"] == 0, metrics
-
-        # Double shutdown must be safe (idempotent, no hang/panic).
-        handler.shutdown()
-    finally:
-        server.shutdown()
+        try:
+            for i in range(10):
+                handler.emit(_record(i))
+            start = time.perf_counter()
+            _run_workers([handler.shutdown], timeout_seconds=5)
+            elapsed = time.perf_counter() - start
+            assert elapsed < 10.0, f"shutdown took {elapsed:.2f}s"
+            assert handler.get_metrics()["in_flight"] == 0
+            _run_workers([handler.shutdown])
+        finally:
+            handler.shutdown()
 
 
 def test_public_wrapper_get_metrics_and_flush():
-    server, port, _received = _make_server(delay=0.0)
-    try:
-        logxide._install()
-        import logging
-
+    with local_http_sink() as sink:
         handler = logxide.HTTPHandler(
-            url=f"http://127.0.0.1:{port}",
+            url=sink.url,
             batch_size=1,
             flush_interval=3600,
             overflow="block",
@@ -242,15 +322,13 @@ def test_public_wrapper_get_metrics_and_flush():
         logger = logging.getLogger("overflow.wrapper")
         logger.setLevel(logging.DEBUG)
         logger.addHandler(handler)
-
-        for i in range(5):
-            logger.info("wrapper-%d", i)
-
-        handler.flush()
-        metrics = handler.get_metrics()
-        assert metrics["emitted"] == 5, metrics
-        assert metrics["in_flight"] == 0, metrics
-        assert metrics["queue_dropped"] == 0, metrics
-        handler.close()
-    finally:
-        server.shutdown()
+        try:
+            for i in range(5):
+                logger.info("wrapper-%d", i)
+            _run_workers([handler.flush])
+            metrics = handler.get_metrics()
+            assert metrics["emitted"] == 5, metrics
+            assert metrics["in_flight"] == 0, metrics
+            assert metrics["queue_dropped"] == 0, metrics
+        finally:
+            handler.close()

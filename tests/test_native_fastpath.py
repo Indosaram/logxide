@@ -32,6 +32,7 @@ def test_native_default_no_formatter(tmp_path):
     log_file = tmp_path / "native.log"
     handler = handlers.FileHandler(str(log_file))
     assert handler._native is True
+    assert handler._inner is not None
     assert handler._inner.isNative() is True
 
     logger = _rust_logger("p6.native.default")
@@ -39,7 +40,6 @@ def test_native_default_no_formatter(tmp_path):
     logger.info("raw message")
     logxide.flush()
     handler.flush()
-    time.sleep(0.2)
 
     assert _lines(str(log_file)) == ["raw message"]
 
@@ -65,7 +65,6 @@ def test_native_parity_plain_percent_formatter(tmp_path):
     assert lx_handler._native is True
     lx_handler.emit(record)
     lx_handler.flush()
-    time.sleep(0.2)
     lx_bytes = (lx_file).read_bytes()
 
     # Compare formatted content parity, normalizing OS newline translation:
@@ -84,7 +83,6 @@ def test_native_with_args(tmp_path):
     logger.info("hi %s", "x")
     logxide.flush()
     handler.flush()
-    time.sleep(0.2)
     assert _lines(str(log_file)) == ["hi x"]
 
 
@@ -97,6 +95,7 @@ def test_custom_formatter_subclass_falls_back(tmp_path):
     handler = handlers.FileHandler(str(log_file))
     handler.setFormatter(CustomFormatter())
     assert handler._native is False
+    assert handler._inner is not None
     assert handler._inner.isNative() is False
 
     logger = _rust_logger("p6.custom")
@@ -104,7 +103,6 @@ def test_custom_formatter_subclass_falls_back(tmp_path):
     logger.info("world")
     logxide.flush()
     handler.flush()
-    time.sleep(0.2)
     assert _lines(str(log_file)) == ["CUSTOM:world"]
 
 
@@ -119,7 +117,6 @@ def test_brace_style_falls_back(tmp_path):
     logger.info("braced")
     logxide.flush()
     handler.flush()
-    time.sleep(0.2)
     assert _lines(str(log_file)) == ["INFO braced"]
 
 
@@ -135,7 +132,6 @@ def test_late_set_formatter_no_duplicate(tmp_path):
 
     logxide.flush()
     handler.flush()
-    time.sleep(0.2)
     assert _lines(str(log_file)) == ["first", "INFO - second"]
 
 
@@ -151,10 +147,12 @@ def test_handler_filter_forces_python_then_restores(tmp_path):
     f = KeepAll()
     handler.addFilter(f)
     assert handler._native is False
+    assert handler._inner is not None
     assert handler._inner.isNative() is False
 
     handler.removeFilter(f)
     assert handler._native is True
+    assert handler._inner is not None
     assert handler._inner.isNative() is True
 
 
@@ -174,7 +172,6 @@ def test_perf_smoke_native_vs_register(tmp_path):
     logxide.flush()
     handler.flush()
     wrap_elapsed = time.perf_counter() - start
-    time.sleep(0.2)
     delivered = len(_lines(str(wrap_file)))
     assert delivered == n, f"native wrapper delivered {delivered} of {n}"
 

@@ -13,6 +13,7 @@ from functools import wraps
 
 from flask import Flask, g, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import text
 
 from logxide import logging
 
@@ -244,7 +245,7 @@ def health_check():
 
     # Check database connection
     try:
-        db.session.execute("SELECT 1")
+        db.session.execute(text("SELECT 1"))
         db_status = "healthy"
     except Exception as e:
         db_logger.error(f"Database health check failed: {str(e)}")

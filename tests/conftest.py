@@ -2,154 +2,138 @@
 Test configuration and fixtures for logxide tests.
 """
 
-import contextlib
+import gc
 import io
 import sys
 import threading
-import time
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from queue import Queue
+from types import SimpleNamespace
 
 import pytest
 
 from logxide import logging
 
 
-def _safe_flush(timeout_seconds=3):
-    """Flush with timeout to prevent Rust-level deadlocks.
+def _run_workers(functions, timeout_seconds: float = 5):
+    """Register completion before starting; rethrow worker errors at the boundary."""
+    workers = []
+    for function in functions:
+        done = threading.Event()
+        outcome = []
 
-    The Rust implementation of logging.flush() acquires HANDLERS.lock().
-    If another thread holds this Mutex while waiting for GIL, it creates
-    a cross-deadlock that Python-level timeouts cannot interrupt.
-    Using a daemon thread with Event.wait() lets us bail out safely.
-    """
-    done = threading.Event()
+        def run(function=function, done=done, outcome=outcome):
+            try:
+                function()
+            except BaseException as error:
+                outcome.append(error)
+            finally:
+                done.set()
 
-    def _do_flush():
-        try:
-            logging.flush()
-        except BaseException:
+        workers.append((threading.Thread(target=run, daemon=True), done, outcome))
+
+    for thread, _, _ in workers:
+        thread.start()
+    failures = []
+    for thread, done, outcome in workers:
+        completed = done.wait(timeout_seconds)
+        thread.join(timeout_seconds if completed else 0)
+        if not completed or thread.is_alive():
+            failures.append(AssertionError("worker did not complete within timeout"))
+        failures.extend(outcome)
+    if failures:
+        unique = list({id(error): error for error in failures}.values())
+        if len(unique) == 1:
+            raise unique[0]
+        raise BaseExceptionGroup("worker failures", unique)
+
+
+def _safe_flush(timeout_seconds: float = 3):
+    """Bound flush completion without hiding errors from the flushing thread."""
+    _run_workers([logging.flush], timeout_seconds)
+
+
+@contextmanager
+def local_http_sink(*, release=None, status=200):
+    """Own a local wire receiver and its errors for exactly one test."""
+    received = Queue()
+    errors = []
+
+    class Sink(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.connection.settimeout(5)
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            received.put((body, dict(self.headers)))
+            if release is not None:
+                assert release.wait(5), "test did not release its HTTP response"
+            self.send_response(status)
+            self.end_headers()
+
+        def log_message(self, *args):
             pass
-        finally:
-            done.set()
 
-    t = threading.Thread(target=_do_flush, daemon=True)
-    t.start()
-    done.wait(timeout=timeout_seconds)
+    class Server(HTTPServer):
+        def handle_error(self, request, client_address):
+            # HTTPServer calls this inside its exception handler.
+            errors.append(sys.exception())
+
+    with Server(("127.0.0.1", 0), Sink) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield SimpleNamespace(
+                url=f"http://127.0.0.1:{server.server_port}", received=received
+            )
+        finally:
+            if release is not None:
+                release.set()
+            _run_workers([server.shutdown])
+            thread.join(5)
+            assert not thread.is_alive(), "HTTP receiver did not stop"
+            if errors:
+                raise errors[0]
+
+
+def _clear_python_handlers():
+    import logging as std_logging
+
+    loggers = [std_logging.root, logging.getLogger()]
+    loggers.extend(std_logging.Logger.manager.loggerDict.values())
+    for logger in loggers:
+        if hasattr(logger, "handlers"):
+            logger.handlers.clear()
+        if hasattr(logger, "_logxide_pylogger"):
+            delattr(logger, "_logxide_pylogger")
 
 
 @pytest.fixture(autouse=True)
 def cleanup_logxide():
-    """Ensure proper cleanup of logxide handlers after each test."""
-    import gc
+    """Preserve the existing reset policy, but report failed drains and cleanup."""
 
-    from logxide import logging
+    def reset():
+        try:
+            _safe_flush()
+        finally:
+            _clear_python_handlers()
+            gc.collect()
 
-    # BEFORE test: flush any pending logs
-    with contextlib.suppress(BaseException):
-        _safe_flush()
-
-    # Clear Python-side logger handlers (but not Rust global handlers)
-    try:
-        import logging as std_logging
-
-        # Clear all logger handlers
-        if hasattr(std_logging.Logger, "manager") and hasattr(
-            std_logging.Logger.manager, "loggerDict"
-        ):
-            for logger_name, logger_obj in list(
-                std_logging.Logger.manager.loggerDict.items()
-            ):
-                if hasattr(logger_obj, "handlers"):
-                    logger_obj.handlers.clear()
-                # Also clear the _logxide_pylogger attribute to force re-wrapping
-                if hasattr(logger_obj, "_logxide_pylogger"):
-                    delattr(logger_obj, "_logxide_pylogger")
-
-        # Clear root logger
-        if hasattr(std_logging, "root") and hasattr(std_logging.root, "handlers"):
-            std_logging.root.handlers.clear()
-            if hasattr(std_logging.root, "_logxide_pylogger"):
-                delattr(std_logging.root, "_logxide_pylogger")
-    except:
-        pass
-
-    # Also clear LogXide's root logger
-    try:
-        root = logging.getLogger()
-        if hasattr(root, "handlers"):
-            root.handlers.clear()
-        if hasattr(root, "_logxide_pylogger"):
-            delattr(root, "_logxide_pylogger")
-    except:
-        pass
-
-    # Force garbage collection before test
-    gc.collect()
-
+    reset()
     yield
-
-    # AFTER test: cleanup
-    with contextlib.suppress(BaseException):
-        _safe_flush()
-
-    # Small delay to let any active operations complete
-    time.sleep(0.05)
-
-    # Complete reset again after test
-    try:
-        import logging as std_logging
-
-        # Clear all logger handlers
-        if hasattr(std_logging.Logger, "manager") and hasattr(
-            std_logging.Logger.manager, "loggerDict"
-        ):
-            for logger_name, logger_obj in list(
-                std_logging.Logger.manager.loggerDict.items()
-            ):
-                if hasattr(logger_obj, "handlers"):
-                    logger_obj.handlers.clear()
-                # Clear the _logxide_pylogger attribute
-                if hasattr(logger_obj, "_logxide_pylogger"):
-                    delattr(logger_obj, "_logxide_pylogger")
-
-        # Clear root logger
-        if hasattr(std_logging, "root") and hasattr(std_logging.root, "handlers"):
-            std_logging.root.handlers.clear()
-            if hasattr(std_logging.root, "_logxide_pylogger"):
-                delattr(std_logging.root, "_logxide_pylogger")
-    except:
-        pass
-
-    # Clear LogXide's root logger
-    try:
-        root = logging.getLogger()
-        if hasattr(root, "handlers"):
-            root.handlers.clear()
-        if hasattr(root, "_logxide_pylogger"):
-            delattr(root, "_logxide_pylogger")
-    except:
-        pass
-
-    # Force garbage collection
-    gc.collect()
+    reset()
 
 
 @pytest.fixture
 def clean_logging_state():
     """Clean logging state before and after each test."""
-    # Clear any existing thread names
-    current_thread_id = threading.current_thread().ident
-
-    # Store original state
-    original_handlers = []
-
-    yield
-
-    # Flush any remaining messages
-    _safe_flush()
-
-    # Reset thread name
-    threading.current_thread().name = "TestThread"
+    original_name = threading.current_thread().name
+    try:
+        yield
+    finally:
+        try:
+            _safe_flush()
+        finally:
+            threading.current_thread().name = original_name
 
 
 @pytest.fixture
@@ -268,13 +252,11 @@ class LogOutputCapture:
 
     def stop_capture(self):
         """Stop capturing output."""
+        _safe_flush()
         if self.original_stdout:
             sys.stdout = self.original_stdout
         if self.original_stderr:
             sys.stderr = self.original_stderr
-        _safe_flush()
-        # Small delay to ensure async logging completes
-        time.sleep(0.05)
         return self.output.getvalue()
 
     def get_lines(self):
@@ -300,8 +282,7 @@ def log_output_capture():
 
 def wait_for_async_logging(timeout: float = 1.0):
     """Wait for async logging to complete."""
-    _safe_flush()
-    time.sleep(0.01)  # Small delay to ensure async processing
+    _safe_flush(timeout_seconds=timeout)
 
 
 @pytest.fixture

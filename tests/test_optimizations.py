@@ -6,6 +6,10 @@ Regression tests for low-risk fixes:
 4. activate_caller_info compatibility layer integration (Step 4).
 """
 
+import json
+
+from conftest import _run_workers, local_http_sink
+
 from logxide import LogRecord, logging
 from logxide.compat_handlers import Formatter as CompatFormatter
 from logxide.compat_handlers import Handler as CompatHandler
@@ -31,11 +35,24 @@ def test_message_roundtrip(clean_logging_state):
 
 def test_tuple_to_array_serialization():
     """Test that tuple-valued fields serialize as JSON arrays."""
-    # We can pass a dict with tuple inside global_context to HTTPHandler
-    handler = HTTPHandler(
-        url="http://localhost:8080", global_context={"my_tuple": (1, 2, 3)}
-    )
-    assert handler is not None
+    with local_http_sink() as sink:
+        handler = HTTPHandler(
+            url=sink.url,
+            batch_size=1,
+            global_context={"my_tuple": (1, 2, 3), "nested": {"pair": ("x", True)}},
+        )
+        try:
+            handler.emit(LogRecord("tuple.wire", 20, "test.py", 1, "tuple-record"))
+            _run_workers([handler.flush])
+            payload = json.loads(sink.received.get(timeout=5)[0])
+            assert isinstance(payload, list)
+            assert len(payload) == 1
+            assert payload[0]["my_tuple"] == [1, 2, 3], payload
+            assert payload[0]["nested"]["pair"] == ["x", True], payload
+            assert handler.get_metrics()["sink_acknowledged"] == 1
+            print(f"tuple-wire={json.dumps(payload, sort_keys=True)}")
+        finally:
+            handler.shutdown()
 
 
 def test_ansi_color_placeholder_direct_support():
