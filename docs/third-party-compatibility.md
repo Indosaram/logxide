@@ -84,9 +84,9 @@ Libraries that:
 
 - **Subclass `logging.Logger`** — Rust type, not subclassable
 - **Subclass `logging.LogRecord`** — Rust type, not subclassable
-- **Override `logging.Formatter.format()`** — On the Rust code path (primary), custom `format()` methods are not called because Rust handles formatting directly. However, if a Python handler is attached, its formatter's `format()` method **will** be called on the Python LogRecord passed to that handler.
+- **Override `logging.Formatter.format()`:** A custom `format()` still runs. A text-sink handler detects a `Formatter` subclass it can't translate and switches to its Python dispatch path, which calls `format()` on a Python LogRecord. What's lost is the fast path: the record is materialized, the GIL is held, and throughput drops.
 - **Use Python `logging.Handler` subclasses** — They are accepted and their `.handle()` method is called once with a Python LogRecord. As of 0.2.0 each handler is dispatched exactly once (a Rust-backed handler no longer double-emits or leaks records to unrelated loggers); a foreign Python handler runs on the Python side, without the fast-path GIL release.
-- **Use `StringIO` stream capture** — Not supported (Rust writes directly)
+- **Use `StringIO` stream capture:** Works on a handler (`StreamHandler(buf)` runs the pure stdlib path); `basicConfig(stream=buf)` does not capture (the Rust backend only knows `sys.stdout`/`sys.stderr` and serves anything else from stderr)
 - **Rely on `caplog` in pytest** — Must use `caplog_logxide` instead
 
 !!! warning "Custom Python Handlers"
@@ -414,7 +414,7 @@ def configure_logging(**kwargs):
 **What requires configuration:**
 
 - **Root logger hijacking** — Set `worker_hijack_root_logger = False` in Celery config, or use the `setup_logging` signal (shown above) to prevent Celery from overwriting logxide's handlers.
-- **TaskFormatter** — Celery's `TaskFormatter` is a `logging.Formatter` subclass that accesses extra attributes (`task_id`, `task_name`) on LogRecord. On the Rust code path, this formatter is not called. It would only work if Celery attaches its own Python handler, in which case it receives a Python LogRecord alongside the Rust pipeline output.
+- **TaskFormatter:** Celery's `TaskFormatter` is a `logging.Formatter` subclass that accesses extra attributes (`task_id`, `task_name`) on LogRecord. On the native fast path this formatter is not called; a logxide text-sink handler that can't translate it switches to the Python dispatch path, where `TaskFormatter.format()` runs on a Python LogRecord (slower, GIL-held). It also works unchanged if Celery attaches its own Python handler.
 
 !!! warning "Celery Root Logger Hijacking"
     Without configuration, Celery removes all root logger handlers on worker startup. Use the `setup_logging` signal or set `worker_hijack_root_logger = False` to prevent this.
@@ -506,7 +506,7 @@ structlog is fundamentally incompatible with logxide due to deep architectural d
 
 1. **Custom Logger subclass** — structlog's `_FixedFindCallerLogger` extends `logging.Logger` to fix stack frame detection. LogXide's Logger is a Rust type that cannot be subclassed.
 
-2. **ProcessorFormatter** — structlog's `ProcessorFormatter` extends `logging.Formatter` with a custom `format()` method that processes both structlog and stdlib records. On logxide's primary Rust code path, this custom `format()` is not called because Rust handles formatting. Even if a Python handler is attached, structlog's processor pipeline expects full control over the formatting chain, which conflicts with logxide's dual-pipeline architecture.
+2. **ProcessorFormatter:** structlog's `ProcessorFormatter` extends `logging.Formatter` with a custom `format()` method that processes both structlog and stdlib records. On the native fast path this custom `format()` is not called; a logxide text-sink handler would switch to its Python dispatch path and run it there, but structlog's processor pipeline expects full control over the formatting chain, and structlog's stdlib integration also requires a `logging.Logger` subclass, which logxide's Rust `Logger` cannot provide.
 
 3. **Processor pipeline** — structlog wraps log records through a chain of Python processors before emission. This pipeline requires Python-side LogRecord manipulation that is incompatible with logxide's Rust pipeline.
 
@@ -530,7 +530,7 @@ handler = HTTPHandler(
 
 **Status:** ⚠️ Limited
 
-`python-json-logger` provides `JsonFormatter`, a `logging.Formatter` subclass with a custom `format()` method. On logxide's primary Rust code path, the custom `format()` is not called. The formatter would only work if attached to a Python handler (which receives a separate Python LogRecord), but the Rust pipeline still formats and outputs independently.
+`python-json-logger` provides `JsonFormatter`, a `logging.Formatter` subclass with a custom `format()` method. On the native fast path the custom `format()` is not called; attached to a logxide text-sink handler, the handler switches to its Python dispatch path and `JsonFormatter.format()` runs on each record (slower, GIL-held).
 
 **Workaround:** Use logxide's `HTTPHandler` with `transform_callback` for JSON-formatted log output:
 
@@ -657,10 +657,8 @@ Does the library use logging.getLogger() for loggers?
 |       |
 |       +-- NO --> Does it use custom logging.Formatter subclass?
 |           |
-|           +-- YES --> Custom Formatter.format() does not run on the primary Rust path.
-|           |           If a Python handler is also attached, the Python handler's
-|           |           formatter can still run on the Python-side LogRecord passed
-|           |           to that handler.
+|           +-- YES --> Formatter.format() runs on the Python dispatch fallback path
+|           |           (slower, GIL-held), not on the primary Rust fast path.
 |           |
 |               +-- NO --> Does it use custom logging.Handler subclass?
 |               |

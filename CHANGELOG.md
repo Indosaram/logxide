@@ -460,7 +460,7 @@ Versus Python stdlib `logging` (subprocess, 100K iter × 3 runs, FileHandler):
 
 LogXide follows semantic versioning:
 - **Major versions** (x.0.0): Breaking API changes
-- **Minor versions** (0.x.0): New features, backward compatible
+- **Minor versions before 1.0** (0.x.0): May include breaking API changes; review migration notes before upgrading
 - **Patch versions** (0.0.x): Bug fixes, backward compatible
 
 ### Support

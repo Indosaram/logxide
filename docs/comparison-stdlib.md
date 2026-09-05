@@ -61,7 +61,7 @@ LogXide is faster on both versions, and the two are at parity. An earlier draft 
 | FileHandler | ✅ (Rust BufWriter) | ✅ |
 | StreamHandler | ✅ (crossbeam channel) | ✅ |
 | RotatingFileHandler | ✅ (Rust native) | ✅ |
-| TimedRotatingFileHandler| ✅ (Rust native + gzip) | ✅ |
+| TimedRotatingFileHandler| ✅ (stdlib rotation + optional gzip) | ✅ |
 | HTTPHandler | ✅ (async batch) | ⚠️ (blocking) |
 | OTLPHandler | ✅ (native) | ❌ |
 | Color output | ✅ (`ColorFormatter`) | ❌ |
@@ -96,7 +96,7 @@ dictConfig(LOGGING_CONFIG)  # Transparently promotes stdlib handlers to LogXide
 
 LogXide prioritizes performance over full stdlib compatibility. Before adopting, note:
 
-- **Custom Python formatters**: `logging.Formatter` subclasses are not called; format strings are processed natively in Rust
+- **Custom Python formatters**: `logging.Formatter` subclasses work, but the handler switches to the slower Python dispatch path (your `format()` runs, output stays stdlib-exact); only plain `%`-style strings run on the native Rust formatter
 - **Subclassing**: `LogRecord` and `Logger` are Rust types and cannot be subclassed
 - **Custom Python handlers**: Accepted via `addHandler()`; a foreign Python handler runs once on the Python side, without the fast-path GIL release. Rust-backed handlers are dispatched once and no longer double-emit or leak to unrelated loggers (fixed in 0.2.0)
 - **pytest `caplog`**: LogXide provides a custom plugin (auto-registered via entry point); requires explicit `logger.addHandler(caplog.handler)` — see [Testing Guide](testing.md)

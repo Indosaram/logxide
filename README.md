@@ -1,16 +1,19 @@
 # LogXide
 
-**Several-fold faster than stdlib logging (roughly 5–11× on file logging, scenario- and machine-dependent), sink-verified. Powered by Rust.**
+**In the historical [sink-verified benchmark runs](docs/benchmarks.md) documented in this repository, LogXide measured several-fold faster than stdlib logging: roughly 5–11× on file logging, scenario- and machine-dependent. That is a record of those runs, not a guarantee for every workload. Powered by Rust.**
 
 Familiar stdlib-style API — for common patterns, change one import and `getLogger`, format strings, and handlers work as expected. It's a **near**-drop-in, not a strict one: some advanced stdlib behaviors differ (flush now drains/waits, `LogRecord`/`Logger` can't be subclassed, custom `Formatter` subclasses fall back to a slower path). See [compatibility](docs/compatibility.md).
 
 ```python
-# Before                              # After
-import logging                        from logxide import logging
+# Before
+import logging
+
+# After
+from logxide import logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('myapp')
-logger.info('Hello, world!')          # Common patterns: same code, several-fold faster.
+logger.info('Hello, world!')  # Same code. Historical benchmark results: see docs/benchmarks.md.
 ```
 
 [![PyPI](https://img.shields.io/pypi/v/logxide)](https://pypi.org/project/logxide/)
@@ -31,7 +34,7 @@ pip install logxide[sentry]
 
 ## Performance
 
-LogXide is performance-first: its native Rust handlers dispatch on the GIL-released fast path, formatting and writing without materializing a Python `LogRecord`. As of 0.2.0 the text-sink wrappers (`FileHandler`, `StreamHandler`, `RotatingFileHandler`) emit through that native Rust path **by default**; a handler only falls back to the Python path for a custom `Formatter` subclass, `{`/`$`-style format strings, or a handler-level Python filter.
+LogXide is performance-first: its native Rust handlers dispatch on the GIL-released fast path, formatting and writing without materializing a Python `LogRecord`. As of 0.2.0 the text-sink wrappers (`FileHandler`, `StreamHandler`, `RotatingFileHandler`) emit through that native Rust path **by default**. A handler switches to the Python path for a custom `Formatter` subclass, `{`/`$`-style format strings, format features the native formatter doesn't replicate (precision like `%.2f`, escaped `%%`, or `%(asctime)s` with stdlib's default milliseconds), or a handler-level Python filter; a handler constructed with non-default file options (`mode`, `encoding`, `delay`, `errors`) or an arbitrary stream object skips the Rust writer entirely and runs the pure stdlib path. Behavior stays stdlib-correct on all of these paths, only speed changes. See [compatibility](docs/compatibility.md).
 
 ### Benchmarks
 
@@ -78,6 +81,8 @@ LogXide intercepts stdlib logging — most libraries work without changes.
 | pytest | ⚠️ | Use `caplog_logxide` instead of `caplog` |
 
 [Full compatibility guide for 20+ libraries →](docs/third-party-compatibility.md)
+
+> Statuses above describe the shipped releases. Lifecycle corrections (propagation, handler removal, repeat-interception edge cases) are in flight on a separate work stream and are not yet re-verified, so treat an edge-case interception claim as pending until that work lands; the detailed guide notes per-library caveats.
 
 ## Built-in Sentry Integration
 
@@ -189,10 +194,12 @@ LogXide reimplements Python's logging in Rust for speed. The API is the same, bu
 ```bash
 git clone https://github.com/Indosaram/logxide
 cd logxide
-pip install maturin
+pip install -e '.[dev]'   # includes pytest-timeout, required by the pytest config
 maturin develop
 pytest tests/
 ```
+
+The Rust toolchain is pinned to 1.88.0 in `rust-toolchain.toml`; rustup installs it automatically. This is the version the project builds with, not a verified minimum supported version.
 
 See [development guide](docs/development.md) for details.
 

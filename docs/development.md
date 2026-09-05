@@ -25,9 +25,9 @@ logxide/
 
 ### Prerequisites
 
-- **Rust**: 1.70+ (install via [rustup](https://rustup.rs/))
+- **Rust**: installed via [rustup](https://rustup.rs/). The repo pins channel **1.88.0** in `rust-toolchain.toml`; rustup installs it automatically. That is the chosen build toolchain, not a verified minimum supported version (MSRV).
 - **Python**: 3.12+
-- **maturin**: For building Python extensions
+- **maturin**: For building Python extensions (included in the `[dev]` extra)
 
 ### Initial Setup
 
@@ -44,8 +44,9 @@ cd logxide
     python -m venv .venv
     source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
-    # Install development dependencies
-    pip install maturin pytest pytest-cov pytest-xdist
+    # Install the package with all development dependencies
+    # ([dev] includes pytest, pytest-timeout, pytest-cov, ruff, pre-commit, maturin)
+    pip install -e '.[dev]'
     ```
 
 === "uv"
@@ -56,7 +57,7 @@ cd logxide
     source .venv/bin/activate
 
     # Install development dependencies
-    uv pip install maturin pytest pytest-cov pytest-xdist
+    uv pip install -e '.[dev]'
     ```
 
 ## Building
@@ -276,11 +277,11 @@ py-spy record -o profile.svg -- python your_script.py
 
 ### Version Management
 
-LogXide uses semantic versioning (MAJOR.MINOR.PATCH):
+LogXide versions as MAJOR.MINOR.PATCH. While the project is 0.x, a **minor** release may include behavior-breaking changes: 0.2.0 shipped breaking flush semantics and a changed async overflow default in a minor bump (see the CHANGELOG). Only after 1.0 do breaking changes move to major releases.
 
-- **MAJOR**: Breaking changes
-- **MINOR**: New features, backwards compatible
-- **PATCH**: Bug fixes, backwards compatible
+- **MAJOR** (from 1.0): breaking changes
+- **MINOR**: new features; may break compatibility while 0.x
+- **PATCH**: bug fixes, backwards compatible
 
 ### Creating a Release
 

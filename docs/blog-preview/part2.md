@@ -16,7 +16,7 @@ To understand why this deadlocked, you need to know how LogXide is structured.
 
 The architecture is basically a bet: what if the entire hot path of Python logging never touched the Python interpreter? `logger.info("Hello")` still looks like Python. But under the hood, the string gets converted to a Rust `String`, packaged into a `LogRecord` (a Rust struct), and processed entirely in native code.
 
-`PyLogger` is a `#[pyclass]` in `src/py_logger.rs`. It wraps a Rust `FastLogger`. Handlers are Rust traits behind `Arc<dyn Handler + Send + Sync>`. The global registry lives in `globals.rs` as `HANDLERS: Mutex<Vec<Arc<dyn Handler + Send + Sync>>>`. File I/O uses `std::fs`. HTTP shipping uses `reqwest`. OTLP uses `opentelemetry-rust`. Only the bridge layer touches PyO3, and only to convert types.
+`PyLogger` is a `#[pyclass]` in `src/py_logger.rs`. It wraps a Rust `FastLogger`. Handlers are Rust traits behind `Arc<dyn Handler + Send + Sync>`. The global registry lives in `globals.rs` as `HANDLERS: Mutex<Vec<Arc<dyn Handler + Send + Sync>>>`. File I/O uses `std::fs`. HTTP shipping uses `ureq`. OTLP encoding uses `prost`/`opentelemetry-proto`. Only the bridge layer touches PyO3, and only to convert types.
 
 I didn't build a Python logging framework in Rust. I built a Rust logging framework with a Python-compatible API. That separation is what made the speedup possible. It's also what made the deadlock inevitable.
 
@@ -36,7 +36,9 @@ Here's how it shook out against the alternatives (Python 3.12, FileHandler, 10K 
 | stdlib          |   145,260 | 1.0×      |
 | Loguru          |    93,896 | 0.65×     |
 
-The ~3× edge over Picologging? Picologging reimplements logging in C but still calls back into Python for I/O. LogXide's handlers are pure Rust end to end. Plus Picologging doesn't run on Python 3.13+ — its Cython bindings are incompatible with recent CPython API changes.
+> *Draft note, kept as dated evidence:* this table is a single-machine, non-sink-verified run from the same harness family the [performance audit](../performance-bottleneck-report-2026-07-13.md) later flagged (§5). It predates the corrected sink-verified methodology and must not be cited as current evidence; the corrected multipliers and the Picologging exclusion (it does not install on Python 3.13+) live in `docs/benchmarks.md`.
+
+The ~3× edge over Picologging in that old run came from Picologging still calling back into Python for I/O while LogXide's handlers are pure Rust end to end. Plus Picologging doesn't run on Python 3.13+, because its Cython bindings are incompatible with recent CPython API changes.
 
 I ran the benchmarks, saw the numbers, and felt pretty good about myself. Then I ran the multi-threaded tests.
 

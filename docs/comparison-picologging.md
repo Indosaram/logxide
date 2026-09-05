@@ -35,10 +35,13 @@ LogXide moves formatting and I/O into a Rust core and releases the GIL for the R
 | Handler                      |   Picologging |               LogXide |
 | :--------------------------- | ------------: | --------------------: |
 | **FileHandler**              |            ✅ | ✅ (Rust `BufWriter`) |
-| **RotatingFileHandler**      |    N/A (none) | ✅ (Rust native)      |
-| **TimedRotatingFileHandler** |    N/A (none) | ✅ (Rust native)      |
+| **RotatingFileHandler**      |    ✅ (Cython)        | ✅ (Rust native)      |
+| **TimedRotatingFileHandler** |    N/A (none) | ✅ (stdlib rotation + optional gzip)      |
 | **HTTPHandler**              |    N/A (none) | ✅ (batch + async)    |
 | **OTLPHandler**              |    N/A (none) | ✅ (native)           |
+
+!!! note "Picologging column"
+    The Picologging column reflects its published feature set, not our measurements: Picologging is excluded from our sink-verified runs (it does not install on the benchmark machine's Python), so no performance claim attaches to it here.
 
 ---
 
@@ -52,7 +55,7 @@ LogXide moves formatting and I/O into a Rust core and releases the GIL for the R
 | FileHandler | ✅ (Rust BufWriter) | ✅ (Cython) |
 | StreamHandler | ✅ (crossbeam channel) | ✅ (Cython) |
 | RotatingFileHandler | ✅ (Rust native) | ✅ (Cython) |
-| TimedRotatingFileHandler| ✅ (Rust native + gzip) | ❌ |
+| TimedRotatingFileHandler| ✅ (stdlib rotation + optional gzip) | ❌ |
 | HTTPHandler | ✅ (async batch) | ❌ |
 | OTLPHandler | ✅ (native) | ❌ |
 | Color output | ✅ (`ColorFormatter`) | ❌ |
@@ -65,7 +68,7 @@ LogXide moves formatting and I/O into a Rust core and releases the GIL for the R
 
 LogXide prioritizes performance over full stdlib compatibility. Before adopting, note:
 
-- **Custom Python formatters**: `logging.Formatter` subclasses are not called; format strings are processed natively in Rust
+- **Custom Python formatters**: `logging.Formatter` subclasses work, but the handler switches to the slower Python dispatch path (your `format()` runs, output stays stdlib-exact); only plain `%`-style strings run on the native Rust formatter
 - **Subclassing**: `LogRecord` and `Logger` are Rust types and cannot be subclassed
 - **Custom Python handlers**: Accepted via `addHandler()`; a foreign Python handler runs once on the Python side, without the fast-path GIL release. Rust-backed handlers are dispatched once and no longer double-emit or leak to unrelated loggers (fixed in 0.2.0)
 - **pytest `caplog`**: LogXide provides a custom plugin (auto-registered via entry point); requires explicit `logger.addHandler(caplog.handler)` — see [Testing Guide](testing.md)

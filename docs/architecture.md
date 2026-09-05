@@ -24,7 +24,7 @@ LogXide delivers high performance through its native Rust implementation, provid
 
 1. **Python Call** → LogXide PyLogger methods via PyO3
 2. **Record Creation** → Rust `LogRecord` with full metadata (logger name, level, timestamp, thread info)
-3. **Handler Dispatch** → Each handler's `emit()` is called (non-blocking for stream/HTTP/OTLP, synchronous for file handlers)
+3. **Handler Dispatch** → Each handler's `emit()` is called (non-blocking for stream/HTTP/OTLP, synchronous for file and rotating-file handlers)
 4. **Output** → Formatted messages written to files/streams/HTTP endpoints
 
 ## Key Components
@@ -88,7 +88,7 @@ pub trait Handler: Send + Sync {
 Logger → emit() → crossbeam-channel sender → Background thread → I/O output
 ```
 
-- `emit()` formats the message and sends it to a bounded `crossbeam-channel` (non-blocking)
+- `emit()` formats the message and sends it to a **bounded** `crossbeam-channel`. The send itself doesn't block the caller, but the queue has finite capacity: when the worker can't keep up, the handler applies its overflow policy and records can be dropped (counted in `get_metrics()` as `queue_dropped`). `StreamHandler` defaults to `drop_newest`; `HTTPHandler`/`OTLPHandler` default to `block`, which back-pressures the producer up to the handler's flush timeout and drops only if that timeout expires. The GIL-released fast path is the one case where a `block` send waits indefinitely.
 - A dedicated background thread performs actual I/O
 - HTTP/OTLP handlers additionally batch records before sending
 
@@ -105,20 +105,17 @@ Logger → emit() → Mutex<BufWriter<File>> → write + conditional flush
 - Simpler and faster for single-thread-dominant workloads
 
 ### Formatters (`src/formatter.rs`)
-- `PercentStyle` — `%(name)s` format (default)
-- `StrFormatStyle` — `{name}` format
-- `StringTemplateStyle` — `$name` / `${name}` format
-- Full support for padding, alignment, and date formatting
+- `PythonFormatter` (`RustFormatter` from Python): `%(name)s` percent-style fields, optional zero-pad/width, `strftime`-style `datefmt`, and a per-second default `asctime` cache
+- `{}`/`$` styles exist only as Python classes (`compat_handlers.py`); handlers using them dispatch through Python instead of the Rust formatter
 - **Direct ANSI color support**: Support for terminal coloring placeholders (`%(ansi_level_color)s`, `%(ansi_reset_color)s`) is natively absorbed into `PercentStyle` (`RustFormatter`/`Formatter`), eliminating the runtime overhead of delegating to a separate `ColorFormatter` wrapper.
 
 ### Filters (`src/filter.rs`)
 - Name-based filtering matching Python's `logging.Filter`
 - Hierarchical name matching (e.g., `"myapp"` matches `"myapp.database"`)
 
-### String Cache (`src/string_cache.rs`)
-- `Arc<str>`-based interning specifically for static logger names and level names.
-- **No message-text caching**: To avoid memory overhead and allocation degradation, the dynamic log message body (text) is not cached. Dead string caching states and redundant message-text cache checks have been completely removed.
-- Reduces allocation overhead for frequently used static strings.
+### Logger Names (`src/fast_logger.rs`)
+- Each `FastLogger` stores its name as a single `Arc<str>` clone instead of a `String` per record.
+- **No message-text caching**: the dynamic log message body (text) is not cached. The former dead string-cache module (`src/string_cache.rs`) was removed outright; its remaining useful behavior lives on as this one-field `Arc<str>` name.
 
 ## Handler Architecture
 
@@ -170,7 +167,7 @@ LogXide releases the GIL for the Rust dispatch only on the **fast path**: a reco
 - **Rust ownership** prevents memory leaks
 - **`Arc`-based sharing** for handlers and formatters across loggers
 - **`BufWriter`** with 64KB buffers reduces syscall overhead for file handlers
-- **String interning** via `Arc<str>` for repeated logger/level names
+- **`Arc<str>` logger name** shared per logger instead of per-record string clones
 
 ## Comparison with Standard Logging
 
@@ -198,4 +195,4 @@ LogXide releases the GIL for the Rust dispatch only on the **fast path**: a reco
 | `prost` / `opentelemetry-proto` | OTLP Protobuf encoding |
 
 !!! note "Format string parsing"
-    The active formatter hot path uses a single-pass O(N) parser; it does not invoke the `regex` crate for `%(field)s` field extraction. The `regex` crate may still appear in `Cargo.toml` for non-hot-path uses, but it is not part of the per-record formatting path.
+    The active formatter hot path uses a single-pass O(N) parser built once at formatter construction (`itoa` handles numeric fields); it does not invoke the `regex` crate for `%(field)s` field extraction, and the `regex` crate is not a dependency of this crate.

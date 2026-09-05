@@ -119,15 +119,28 @@ logger.addHandler(stdlib.FileHandler('app.log'))  # runs once, synchronously in 
 logger.addHandler(FileHandler('app.log'))
 ```
 
-### 2. StringIO capture doesn't work
+### 2. StringIO capture: handler vs basicConfig
+
+A `StreamHandler` with a non-default stream object runs the pure stdlib path, so attaching one to a handler captures normally (without the native fast path):
 
 ```python
-# ❌ WRONG — Rust writes directly to OS stdout/stderr
 import io
-stream = io.StringIO()
-handler = logging.StreamHandler(stream)  # Won't capture
+from logxide import logging, StreamHandler
 
-# ✅ CORRECT — Use file-based testing
+buf = io.StringIO()
+handler = StreamHandler(buf)  # stdlib path: capture works, native fast path does not
+logger = logging.getLogger('myapp')
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+logger.info('Test message')
+handler.flush()
+assert 'Test message' in buf.getvalue()
+```
+
+What doesn't work is passing a Python file-like object to `basicConfig(stream=...)`: the Rust backend only recognizes `sys.stdout` and `sys.stderr`, and anything else is served by stderr instead, so the StringIO stays empty. For `basicConfig`-based tests, log to a real file:
+
+```python
+# ✅ basicConfig capture: use a real file
 import tempfile
 with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.log') as f:
     logging.basicConfig(filename=f.name, level=logging.INFO, force=True)
@@ -278,11 +291,11 @@ The `overflow` constructor argument controls what happens when the queue saturat
 
 | `overflow` | Behavior |
 |------------|----------|
-| `"block"` (default) | Durable: the producer waits for queue space, so no records are dropped (`queue_dropped` stays 0) |
+| `"block"` (default) | Backpressure: the producer waits for queue space. On the attached path the wait is bounded by the handler's flush timeout (30s default); if it expires, the record is dropped and counted in `queue_dropped`. Only the GIL-released fast-path producer waits unboundedly |
 | `"drop_oldest"` | Under saturation, evict the oldest queued record to make room; dropped records are counted in `queue_dropped` |
 | `"drop_newest"` | Under saturation, drop the incoming record; counted in `queue_dropped` |
 
-Choose `"block"` when durability matters and `"drop_oldest"`/`"drop_newest"` when you would rather shed load than back-pressure the producer. Either way, `get_metrics()` tells you exactly how many records were delivered versus dropped.
+Choose `"block"` when you want backpressure instead of load shedding (and check `get_metrics()` to confirm nothing was shed), and `"drop_oldest"`/`"drop_newest"` when you would rather shed load than back-pressure the producer. Either way, `get_metrics()` tells you exactly how many records were delivered versus dropped.
 
 ## Examples
 

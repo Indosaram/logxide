@@ -28,7 +28,8 @@ For development or building from source:
 
 ### Prerequisites
 
-1. Install `maturin` to build the Python package:
+1. A Rust toolchain via [rustup](https://rustup.rs/). This repository pins channel **1.88.0** in `rust-toolchain.toml`, which rustup installs automatically. That is the version the project builds with, not a verified minimum supported version (MSRV).
+2. Python 3.12 or newer
 
 === "pip"
 
@@ -57,8 +58,9 @@ cd logxide
 === "pip"
 
     ```bash
-    # Install development dependencies
-    pip install maturin pytest pytest-cov
+    # Install the package with all development dependencies ([dev] includes
+    # pytest, pytest-timeout, pytest-cov, ruff, pre-commit, maturin, and more)
+    pip install -e '.[dev]'
 
     # Build in development mode
     maturin develop
@@ -71,7 +73,7 @@ cd logxide
 
     ```bash
     # Install development dependencies
-    uv pip install maturin pytest pytest-cov
+    uv pip install -e '.[dev]'
 
     # Build in development mode
     maturin develop
@@ -82,12 +84,11 @@ cd logxide
 
 ### Running Tests
 
+The repo's pytest configuration sets `--timeout=60`, which requires **pytest-timeout**; it ships in the `[dev]` extra, so installing with `.[dev]` is the supported setup.
+
 === "pip"
 
     ```bash
-    # Install test dependencies
-    pip install pytest pytest-cov pytest-xdist
-
     # Run test suite
     pytest tests/ -v
 
@@ -98,9 +99,6 @@ cd logxide
 === "uv"
 
     ```bash
-    # Install test dependencies
-    uv pip install pytest pytest-cov pytest-xdist
-
     # Run test suite
     pytest tests/ -v
 

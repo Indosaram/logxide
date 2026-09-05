@@ -96,13 +96,24 @@ logger.addHandler(handler)
 logger.info("Hello!")
 
 handler.records         # [LogRecord(...)]
-handler.text            # "INFO test Hello!\n"
+handler.text            # "test INFO Hello!\n"
 handler.record_tuples   # [("test", 20, "Hello!")]
 handler.clear()         # Reset for next test
 ```
 
 !!! tip "Performance"
     `MemoryHandler` stores records in Rust's `Vec<LogRecord>` behind a `Mutex`, making it significantly faster than Python-based alternatives for high-volume capture.
+
+---
+
+## Documentation Code-Block Checks
+
+`tests/test_doc_codeblocks.py` guards the examples in these docs at two distinct levels:
+
+1. **Syntax**: every ```python block in `docs/` (plus the root `README.md` and `SECURITY.md`) is extracted and compiled. A syntax error fails CI; nothing is executed at this level.
+2. **Runtime**: standalone blocks are also executed. Blocks that opt out with `# notest`, deliberate wrong examples (marked with ❌), server startups, placeholder DSNs/URLs, and partial framework snippets are skipped. Executed capture-style examples assert against the MemoryHandler sink (`record_tuples` / `text`), so a failing assert fails CI.
+
+Root `README.md` and `SECURITY.md` blocks are included in the same collection. `tests/test_review_doc_collection.py` checks that their extracted blocks are included; dedicated security and integration recipe tests verify real sink and response behavior.
 
 ---
 

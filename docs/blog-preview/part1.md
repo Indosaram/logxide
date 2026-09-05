@@ -173,7 +173,7 @@ LogXide is several-fold faster than stdlib logging — roughly 5–11× on file 
 | Structured | ~7–9× |
 | with `%s` args | ~5–6× |
 
-It's also faster than Microsoft's picologging (written in C) on the same Python version, while additionally running on Python 3.13+/3.14 and having Sentry/OTLP built in. Picologging exists and is good; LogXide's edge is the extra reach and integrations.
+It also came out ahead of Microsoft's picologging (written in C) in the legacy head-to-head runs on the same Python version. That comparison came from the older, non-sink-verified harness (picologging doesn't install on Python 3.13+, so the current benchmarks assert no multiplier against it), while LogXide additionally runs on Python 3.13+/3.14 and has Sentry/OTLP built in. Picologging exists and is good; LogXide's edge is the extra reach and integrations.
 
 Full benchmarks with methodology are [on GitHub](https://github.com/Indosaram/logxide/blob/main/docs/benchmarks.md).
 

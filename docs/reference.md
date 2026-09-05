@@ -50,6 +50,9 @@ handler.setFormatter(formatter)
 | `encoding` | `str \| None` | `None` | File encoding |
 | `delay` | `bool` | `False` | Delay file creation until first emit |
 
+!!! note "Native writer conditions"
+    The Rust writer is created only for append mode (`mode='a'`) with `encoding=None`, `delay=False`, and `errors=None`. Any other combination runs the pure stdlib `logging.FileHandler` path: output stays correct, but there is no native fast path.
+
 **Advanced methods:**
 
 | Method | Description |
@@ -65,12 +68,14 @@ handler.setFormatter(formatter)
 # notest
 from logxide import StreamHandler
 
-handler = StreamHandler(stream='stderr')  # 'stdout' or 'stderr'
+handler = StreamHandler()  # stderr, native fast path
+# StreamHandler(sys.stdout)        # native fast path
+# StreamHandler(any_file_object)   # pure stdlib path (no native fast path)
 ```
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `stream` | `IO[str] \| None` | `None` (stderr) | `sys.stdout` or `sys.stderr` |
+| `stream` | `IO[str] \| None` | `None` (stderr) | `None`, `sys.stdout`, or `sys.stderr` uses the native Rust handler; any other file-like object runs the pure stdlib handler |
 
 **Advanced methods:**
 
@@ -97,6 +102,9 @@ handler = RotatingFileHandler(
 | `mode` | `str` | `'a'` | File open mode |
 | `maxBytes` | `int` | `0` | Max file size before rotation (0 = no rotation) |
 | `backupCount` | `int` | `0` | Number of backup files to keep |
+
+!!! note "Native writer conditions"
+    Like `FileHandler`, the Rust writer requires append mode, `encoding=None`, `delay=False`, and `errors=None`; otherwise the pure stdlib `RotatingFileHandler` path is used.
 
 **Advanced methods:**
 
@@ -136,7 +144,7 @@ handler = HTTPHandler(
 | `capacity` | `int` | `10000` | Max buffer capacity |
 | `batch_size` | `int` | `1000` | Records per batch |
 | `flush_interval` | `int` | `30` | Seconds between auto-flush |
-| `overflow` | `str` | `"block"` | Queue-saturation policy: `"block"` (durable, no drops), `"drop_oldest"`, or `"drop_newest"` |
+| `overflow` | `str` | `"block"` | Queue-saturation policy: `"block"` (backpressure, bounded by the flush timeout; a record is dropped and counted once the timeout expires), `"drop_oldest"`, or `"drop_newest"` |
 | `global_context` | `dict \| None` | `None` | Static fields added to every record |
 | `transform_callback` | `Callable \| None` | `None` | `fn(records) -> transformed` for custom JSON |
 | `context_provider` | `Callable \| None` | `None` | `fn() -> dict` for dynamic context per batch |
@@ -180,7 +188,7 @@ handler = OTLPHandler(
 | `capacity` | `int` | `10000` | Max buffer capacity |
 | `batch_size` | `int` | `1000` | Records per batch |
 | `flush_interval` | `int` | `30` | Seconds between auto-flush |
-| `overflow` | `str` | `"block"` | Queue-saturation policy: `"block"` (durable, no drops), `"drop_oldest"`, or `"drop_newest"` |
+| `overflow` | `str` | `"block"` | Queue-saturation policy: `"block"` (backpressure, bounded by the flush timeout; a record is dropped and counted once the timeout expires), `"drop_oldest"`, or `"drop_newest"` |
 | `error_callback` | `Callable \| None` | `None` | `fn(error_msg)` for failure handling |
 
 **Advanced methods:**
@@ -206,7 +214,7 @@ logger.info("test message")
 
 # Access captured records
 handler.records          # List of LogRecord objects
-handler.text             # "INFO test_logger test message\n..."
+handler.text             # "test_logger INFO test message\n..."
 handler.record_tuples    # [("test_logger", 20, "test message")]
 handler.clear()          # Clear all captured records
 ```
@@ -259,24 +267,28 @@ logging.basicConfig(
 )
 ```
 
-### StrFormatStyle
+!!! note "asctime differences on the direct Rust formatter"
+    The formatters `basicConfig` installs tokenize `%(...)s` patterns in Rust and stringify values directly. `%(asctime)s` renders as `%Y-%m-%d %H:%M:%S` without stdlib's default `,mmm` milliseconds suffix unless `datefmt` supplies sub-second fields. Python `%` conversion semantics (precision like `%.2f`), `%%` unescaping, and stdlib `_defaults` are intentionally not replicated; wrapper handlers that need exact stdlib output switch to their Python dispatch path instead (see [compatibility](compatibility.md#native-fast-path-vs-python-fallback)).
+
+### `{}`-style / `$`-style (StrFormatStyle / StringTemplateStyle)
+
+`basicConfig()` doesn't take a `style` argument; a brace or dollar format string passed there renders literally. Use a `Formatter` on a handler instead:
 
 ```python
 # notest
-logging.basicConfig(
-    format='{asctime} - {name} - {levelname} - {message}',
-    style='{'
-)
+from logxide import Formatter, FileHandler
+
+handler = FileHandler('app.log')
+# Brace and dollar styles run on the Python dispatch path (not the native fast path)
+handler.setFormatter(Formatter('{levelname}:{name}:{message}', style='{'))
 ```
 
-### StringTemplateStyle
-
 ```python
 # notest
-logging.basicConfig(
-    format='$asctime - $name - $levelname - $message',
-    style='$'
-)
+from logxide import Formatter, StreamHandler
+
+handler = StreamHandler()
+handler.setFormatter(Formatter('${levelname}:${name}:${message}', style='$'))
 ```
 
 !!! note "Direct ANSI Color Support"
@@ -416,24 +428,6 @@ These functions maintain API compatibility with Python's standard `logging` modu
 ---
 
 ## Utility Functions
-
-### `register_python_handler`
-
-Register a custom Python callable as a log handler in the Rust pipeline.
-
-```python
-# notest
-from logxide import logging
-
-def my_handler(record):
-    print(f"Custom: {record.getMessage()}")
-
-logging.register_python_handler(my_handler)
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `handler` | `Callable` | A callable that accepts a `LogRecord` |
 
 ### `uninstall`
 

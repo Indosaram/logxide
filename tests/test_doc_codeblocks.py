@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-DOCS_DIR = Path(__file__).parent.parent / "docs"
+ROOT = Path(__file__).parent.parent
+DOCS_DIR = ROOT / "docs"
 
 # Regex to extract fenced Python code blocks from markdown
 CODE_BLOCK_RE = re.compile(
@@ -34,7 +35,9 @@ def _extract_codeblocks(md_path: Path) -> list[tuple[str, int, str]]:
         code = textwrap.dedent(match.group(1))
         # Calculate line number of the block start
         line_no = content[: match.start()].count("\n") + 1
-        rel_path = md_path.relative_to(DOCS_DIR)
+        rel_path = md_path.relative_to(
+            DOCS_DIR if md_path.is_relative_to(DOCS_DIR) else ROOT
+        )
         block_id = f"{rel_path}:L{line_no}"
         blocks.append((block_id, i, code))
     return blocks
@@ -43,7 +46,8 @@ def _extract_codeblocks(md_path: Path) -> list[tuple[str, int, str]]:
 def _collect_all_codeblocks() -> list[tuple[str, str]]:
     """Collect all Python code blocks from all docs."""
     blocks = []
-    for md_file in sorted(DOCS_DIR.rglob("*.md")):
+    documents = [*DOCS_DIR.rglob("*.md"), ROOT / "README.md", ROOT / "SECURITY.md"]
+    for md_file in sorted(documents):
         for block_id, _, code in _extract_codeblocks(md_file):
             blocks.append((block_id, code))
     return blocks

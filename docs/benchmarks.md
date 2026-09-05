@@ -8,11 +8,14 @@ This document provides comprehensive performance analysis of LogXide compared to
 - **Python**: 3.12.11 / 3.14.2
 - **Test Methodology**: Multiple runs (3 iterations) with averages, garbage collection between tests
 - **Libraries Tested**: LogXide, Picologging, Structlog
-- **Test Date**: December 30, 2024 (external), March 19, 2026 (internal), June 12, 2026 (Unreleased)
+- **Test Date**: December 30, 2024 (external), March 19, 2026 (internal), June 12, 2026 (optimization pass vs v0.1.19)
 
-## Unreleased Optimization Pass (June 12, 2026)
+## Optimization Pass Measured June 12, 2026
 
-The next release introduces a series of hot-path optimizations measured against the v0.1.19 baseline. Methodology: `benchmark/perf_micro.py`, 200K iterations × 5 runs, FileHandler with formatter `"%(asctime)s - %(name)s - %(levelname)s - %(message)s"`, Python 3.14 on macOS arm64, release build with `lto = "fat"` and `codegen-units = 1`.
+!!! note "Dated evidence"
+    This pass was measured against the **v0.1.19 baseline** on June 12, 2026, before the 0.2.1/0.2.2 releases shipped. The tables below were originally published as "Unreleased"; they are kept as a record of that measurement pass and are not a description of the current release. For the current state, use the sink-verified sections further down this page.
+
+The pass introduces a series of hot-path optimizations measured against the v0.1.19 baseline. Methodology: `benchmark/perf_micro.py`, 200K iterations × 5 runs, FileHandler with formatter `"%(asctime)s - %(name)s - %(levelname)s - %(message)s"`, Python 3.14 on macOS arm64, release build with `lto = "fat"` and `codegen-units = 1`.
 
 ### Self-Throughput (vs prior LogXide release)
 
@@ -58,7 +61,7 @@ Low-level `emit()` latency and throughput measurements for each handler type.
 | RotatingFileHandler | 67ns | 83ns | 84ns | 15.0M |
 | MemoryHandler | 67ns | 83ns | 84ns | 15.0M |
 
-### Throughput (200K messages via `logger.info`, Unreleased build)
+### Throughput (200K messages via `logger.info`, June 12, 2026 build)
 
 Methodology: `benchmark/perf_micro.py`, FileHandler with `"%(asctime)s - %(name)s - %(levelname)s - %(message)s"` format, Python 3.14, 5 runs:
 

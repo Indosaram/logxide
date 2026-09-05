@@ -25,13 +25,13 @@ LogXide is a Rust-based Python extension that provides high-performance logging.
 - Experience with Rust programming
 - Familiarity with Python and its logging module
 - Understanding of PyO3 for Python-Rust bindings
-- Knowledge of async programming (Tokio)
+- Familiarity with background-worker concurrency (the handlers use `crossbeam-channel` worker threads, not an async runtime)
 
 ## Development Setup
 
 ### Prerequisites
 
-- Rust 1.70 or later
+- Rust via [rustup](https://rustup.rs/): the repo pins channel **1.88.0** in `rust-toolchain.toml` (the chosen build toolchain, not a verified MSRV); rustup installs it automatically
 - Python 3.12 or later
 - Git
 
@@ -52,7 +52,7 @@ LogXide is a Rust-based Python extension that provides high-performance logging.
 
 4. Install development dependencies:
    ```bash
-   pip install maturin pytest pytest-cov pytest-xdist ruff mypy
+   pip install -e '.[dev]'   # pytest, pytest-timeout (required by the pytest config), pytest-cov, ruff, pre-commit, maturin
    ```
 
 5. Install pre-commit hooks:
@@ -245,7 +245,7 @@ LogXide uses a layered architecture:
 
 ### Performance Considerations
 
-- **Async by Default**: Use async patterns where possible
+- **Offload blocking I/O**: handlers push work to background worker threads over bounded `crossbeam-channel` queues instead of blocking the caller; account for queue overflow in any new async path
 - **Minimize Allocations**: Avoid unnecessary memory allocations
 - **Efficient String Handling**: Use efficient string operations
 - **Benchmark New Features**: Measure performance impact
@@ -272,7 +272,7 @@ LogXide uses a layered architecture:
 
 ### Version Numbering
 
-LogXide follows [Semantic Versioning](https://semver.org/):
+LogXide versions as MAJOR.MINOR.PATCH. While the project is 0.x, a **minor** release may include behavior-breaking changes (0.2.0's changed flush semantics and async overflow default shipped in a minor bump; see the CHANGELOG). After 1.0:
 
 - **MAJOR**: Breaking changes
 - **MINOR**: New features, backward compatible
@@ -291,7 +291,7 @@ LogXide follows [Semantic Versioning](https://semver.org/):
 - **Documentation**: Check the README and docs
 - **Issues**: Search existing issues
 - **Discussions**: Use GitHub Discussions for questions
-- **Email**: Contact maintainers at logxide@example.com
+- **Email**: Contact the maintainers at freedomzero91@gmail.com (the address declared in `pyproject.toml`)
 
 ## Recognition
 

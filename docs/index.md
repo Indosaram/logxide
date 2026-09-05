@@ -25,7 +25,7 @@ LogXide is a high-performance logging library for Python, delivering **several-f
 - **High Performance**: Rust-powered logging with several-fold the throughput of stdlib (roughly 5–11× on file logging; sink-verified, machine-specific, and at parity across Python 3.12 and 3.14)
 - **Familiar API**: stdlib-compatible for the common patterns; one-line migration from `import logging`
 - **Thread-Safe**: Complete support for multi-threaded applications via Rust `parking_lot::Mutex` + `arc_swap::ArcSwap`
-- **Direct Processing**: Efficient log message processing with native Rust handlers (file I/O synchronous, stream/HTTP/OTLP non-blocking)
+- **Direct Processing**: Efficient log message processing with native Rust handlers (file and rotating-file I/O synchronous; stream/HTTP/OTLP handed to a bounded background queue, which can shed load under saturation, with `get_metrics()` accounting)
 - **Rich Formatting**: All Python logging format specifiers with advanced features
 - **Level Filtering**: Hierarchical logger levels with inheritance
 - **Sentry Integration**: Automatic error tracking when a Sentry SDK is already configured (optional)
