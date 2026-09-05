@@ -399,7 +399,7 @@ wheels = [
 
 [[package]]
 name = "logxide"
-version = "0.1.19"
+version = "0.2.2"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -449,7 +449,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-cov", marker = "extra == 'dev'" },
     { name = "pytest-timeout", marker = "extra == 'dev'", specifier = ">=2.3.1" },
-    { name = "ruff", marker = "extra == 'dev'" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = "==0.12.3" },
     { name = "sentry-sdk", marker = "extra == 'dev'", specifier = ">=1.40.0" },
     { name = "sentry-sdk", marker = "extra == 'sentry'", specifier = ">=1.40.0" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.35.0" },

@@ -1,10 +1,7 @@
 {
-    "venv": ".venv",
-    "venvPath": ".",
-    "pythonVersion": "3.13",
+    "pythonVersion": "3.12",
     "typeCheckingMode": "basic",
     "useLibraryCodeForTypes": true,
-    "autoSearchPaths": true,
     "extraPaths": [],
     "reportMissingImports": "none",
     "reportAttributeAccessIssue": "none",
