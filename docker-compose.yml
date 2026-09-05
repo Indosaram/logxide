@@ -68,7 +68,7 @@ services:
         environment:
             - PYTHONPATH=/home/logxide
 
-    # Benchmark runner with .venv312
+    # Benchmark runner with an isolated virtual environment
     benchmark:
         build:
             context: .
@@ -84,10 +84,10 @@ services:
         working_dir: /app
         command: >
             bash -c "
-            python3.12 -m venv .venv312 &&
-            source .venv312/bin/activate &&
+            python3 -m venv .venv-benchmark &&
+            source .venv-benchmark/bin/activate &&
             pip install -e . &&
-            python benchmark/run_benchmarks.py
+            python benchmark/basic_handlers_benchmark.py
             "
 
 volumes:
