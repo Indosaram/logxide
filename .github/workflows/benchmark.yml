@@ -64,5 +64,5 @@ jobs:
                   name: benchmark-results-py${{ matrix.python-version }}
                   path: |
                       benchmark/perf_results/
-                      basic_handlers_benchmark_*.json
+                      benchmark/basic_handlers_benchmark_*.json
                   if-no-files-found: ignore
