@@ -122,7 +122,7 @@ async def start_processing(background_tasks: BackgroundTasks):
 
     background_tasks.add_task(process_data, task_id, data)
 
-    logger.info(f'Queued background task {task_id}')
+    task_logger.info(f'Queued background task {task_id}')
     return {"task_id": task_id, "status": "queued"}
 ```
 
@@ -206,6 +206,7 @@ from sentry_sdk.integrations.asgi import SentryAsgiMiddleware
 sentry_sdk.init(dsn="your-dsn")
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from logxide import logging
 
 app = FastAPI()
@@ -216,5 +217,8 @@ logger = logging.getLogger(__name__)
 @app.exception_handler(Exception)
 async def exception_handler(request, exc):
     logger.exception("Unhandled exception", exc_info=exc)
-    return {"error": "Internal server error"}
+    return JSONResponse(
+        status_code=500,
+        content={"error": "Internal server error"}
+    )
 ```

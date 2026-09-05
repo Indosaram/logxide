@@ -142,21 +142,26 @@ logger.error("Checkout failed")  # Breadcrumb trail included
 
 ### Control Sentry Integration
 
-You can explicitly control Sentry integration:
+Configure the SDK before constructing a handler: availability is checked at
+handler creation, not again for every log. Attach the handler with `addHandler`,
+not `basicConfig(handlers=...)`, which this adapter does not support. This
+dedicated logger uses the direct LogXide `getLogger` API and does not propagate
+to the automatically configured root handler, avoiding duplicate events.
 
 ```python
-from logxide import logging
+import sentry_sdk
 
-# Attach the Sentry handler explicitly. It only delivers events once a
-# Sentry SDK has been configured via sentry_sdk.init() or SENTRY_* env vars.
-logging.basicConfig(handlers=[SentryHandler()])
+sentry_sdk.init(dsn="your-dsn")
 
-# Note: If you need to disable Sentry integration for some reason,
-# you can configure it through environment variables or Sentry SDK directly
+from logxide import SentryHandler, getLogger, logging
 
-# Check if Sentry is available
-from logxide import SentryHandler
-if SentryHandler and SentryHandler().is_available:
+logger = getLogger("myapp.sentry")
+logger.setLevel(logging.WARNING)
+logger.propagate = False
+sentry_handler = SentryHandler()
+logger.addHandler(sentry_handler)
+
+if sentry_handler.is_available:
     print("Sentry is configured and ready")
 ```
 
@@ -172,21 +177,32 @@ export SENTRY_RELEASE="myapp@1.0.0"
 
 ### Custom Filtering
 
-Create custom filters to control what goes to Sentry:
+After configuring the SDK, use a dedicated logger with a handler-level filter.
+Python handler filters receive a LogRecord with `getMessage()`; raw LogXide
+logger filters receive a dictionary instead, so do not attach this filter with
+`logger.addFilter`. Disable propagation so an unfiltered root Sentry handler
+cannot forward the same message.
 
 ```python
+from logxide import SentryHandler, getLogger, logging
+
 class SensitiveDataFilter(logging.Filter):
     def filter(self, record):
-        # Don't send logs containing sensitive data to Sentry
-        if hasattr(record, 'msg') and 'password' in str(record.msg).lower():
-            return False
-        return True
+        # Check the rendered message, including %-format arguments.
+        return 'password' not in record.getMessage().lower()
 
-# Apply filter to Sentry handler
+logger = getLogger("myapp.sentry.filtered")
+logger.setLevel(logging.WARNING)
+logger.propagate = False
 sentry_handler = SentryHandler()
 sentry_handler.addFilter(SensitiveDataFilter())
 logger.addHandler(sentry_handler)
 ```
+
+This example drops matching messages only on this logger's Sentry route. It is
+not general data scrubbing: it does not inspect `extra`, exception contents,
+other loggers, or events captured by Sentry framework integrations. Never log
+secrets; configure SDK event scrubbing separately for those other paths.
 
 ## Best Practices
 
@@ -386,6 +402,7 @@ from sentry_sdk.integrations.asgi import SentryAsgiMiddleware
 sentry_sdk.init(dsn="your-dsn")
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from logxide import logging
 
 app = FastAPI()
@@ -396,7 +413,10 @@ logger = logging.getLogger(__name__)
 @app.exception_handler(Exception)
 async def exception_handler(request, exc):
     logger.exception("Unhandled exception", exc_info=exc)
-    return {"error": "Internal server error"}
+    return JSONResponse(
+        status_code=500,
+        content={"error": "Internal server error"}
+    )
 ```
 
 ## Advanced Usage

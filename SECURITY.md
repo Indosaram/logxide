@@ -2,12 +2,10 @@
 
 ## Supported Versions
 
-LogXide follows a security-first approach. We provide security updates for the following versions:
-
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
-| < 0.1   | :x:                |
+The current repository version is **0.2.2**, as declared in `pyproject.toml`.
+This policy does not establish a guaranteed security-support period or a backport
+commitment for any release line. Include the affected version in your report;
+maintainers will need to determine which releases require a fix.
 
 ## Reporting a Vulnerability
 
@@ -17,7 +15,15 @@ We take security vulnerabilities seriously. If you discover a security vulnerabi
 
 **Please do NOT report security vulnerabilities through public GitHub issues.**
 
-Instead, please send an email to: **security@logxide.example.com**
+Contact the repository-declared maintainer at **freedomzero91@gmail.com** (from
+`pyproject.toml`). Delivery to this address has not been verified by this policy.
+Start with a brief description and ask how to share sensitive reproduction data;
+do not include live credentials or unnecessary personal data.
+
+GitHub private vulnerability reporting enablement has not been verified. A login
+page at the reporting URL is not confirmation that the feature is enabled. Do not
+rely on that route unless GitHub actually offers private reporting for this
+repository after you sign in.
 
 Include the following information:
 
@@ -30,30 +36,23 @@ Include the following information:
 
 ### What to Expect
 
-- **Acknowledgment**: We will acknowledge receipt of your report within 48 hours
-- **Assessment**: We will assess the vulnerability and determine its severity
-- **Timeline**: We will provide an estimated timeline for fixing the vulnerability
-- **Updates**: We will keep you informed of progress throughout the process
-- **Credit**: We will credit you for the discovery (unless you prefer to remain anonymous)
-
-### Response Timeline
-
-- **Critical vulnerabilities**: Fix within 7 days
-- **High vulnerabilities**: Fix within 14 days
-- **Medium vulnerabilities**: Fix within 30 days
-- **Low vulnerabilities**: Fix within 60 days
+There is no guaranteed acknowledgment, assessment, or remediation deadline.
+Coordinate disclosure and any desired attribution with the maintainer; indicate
+whether you prefer to remain anonymous. Do not assume receipt until you receive
+a response.
 
 ## Security Considerations
 
 ### LogXide Design Principles
 
-LogXide is designed with security in mind:
-
-1. **Memory Safety**: Written in Rust to prevent memory-related vulnerabilities
-2. **Input Validation**: All inputs are validated and sanitized
-3. **Minimal Dependencies**: Limited external dependencies to reduce attack surface
-4. **Secure Defaults**: Secure configuration by default
-5. **No Network Access**: Core logging functionality doesn't require network access
+1. **Rust and Python**: Rust's safety checks reduce some memory-safety risks;
+   they are not a guarantee that the bindings or dependencies are vulnerability-free.
+2. **Application input**: Messages are not automatically sanitized or redacted.
+   Applications must choose what data to log and how to handle untrusted input.
+3. **Destinations**: File and stream logging need no network destination, but
+   configured HTTP, OTLP, and integration handlers can transmit logs externally.
+4. **Deployment**: Review destination access, file permissions, retention, and
+   dependency updates for your application rather than assuming secure defaults.
 
 ### Potential Security Concerns
 
@@ -149,63 +148,92 @@ logger.critical("Critical condition")        # Immediate action required
 ```
 
 #### 4. Sensitive Data Handling
+
+Prefer not to log secrets at all. This example creates an application logger and
+masks case-insensitive `password=` fields whose values contain no
+whitespace, including punctuation. It handles literal messages and `%`-style
+parameters by rendering `record.getMessage()` before masking and clearing `args`.
+It is not a general secret detector: quoted values containing spaces, other field
+names, `extra` fields, exception text, and stack traces need separate treatment.
+
+Use the Python-compatible `logxide.handlers.StreamHandler` wrapper, not a direct
+Rust handler or a logger-level filter. Native logger filters receive a dictionary
+with raw `msg` and no `args`, so they cannot safely redact interpolated values.
+Adding a handler filter selects Python fallback. The `IsolatedStreamHandler`
+subclass below copies each record before running filters so other handlers do
+not see its mutations; the base wrapper does not provide this isolation.
+
 ```python
-# Create a filter to remove sensitive data
+import copy
+import re
+
+from logxide import getLogger
+from logxide.handlers import StreamHandler
+
+
 class SensitiveDataFilter:
     def filter(self, record):
-        # Remove or mask sensitive data
-        if hasattr(record, 'msg'):
-            record.msg = re.sub(r'password=\w+', 'password=***', record.msg)
+        record.msg = re.sub(
+            r"(?i)\b(password=)\S+", r"\1***", record.getMessage()
+        )
+        record.args = ()
         return True
 
-# Apply filter to logger
-logger.addFilter(SensitiveDataFilter())
+
+class IsolatedStreamHandler(StreamHandler):
+    def handle(self, record):
+        return super().handle(copy.copy(record))
+
+
+logger = getLogger("security.recipe")
+handler = IsolatedStreamHandler()
+handler.addFilter(SensitiveDataFilter())
+logger.addHandler(handler)
 ```
+
+Only this handler's output is masked. Replace unfiltered sinks or apply an
+equivalent policy to every destination, including propagated/root handlers;
+adding this handler does not protect existing destinations. Use `handle()`, not
+`emit()`, when delivering records directly so filters run. Remove, flush, and
+close the handler when your application no longer needs it.
 
 ### Security Testing
 
-LogXide includes security-focused tests:
-
-1. **Input Validation Tests**: Test handling of malicious inputs
-2. **Memory Safety Tests**: Rust's memory safety prevents many vulnerabilities
-3. **Fuzzing**: Regular fuzzing to find edge cases
-4. **Static Analysis**: Code analysis to identify potential issues
+The CI workflow (`.github/workflows/ci.yml`) defines lint/type checks, tests, and
+`cargo audit`. This describes configured checks, not a guarantee that a particular
+run passed or that all security issues are detected. No regular fuzzing program
+or independent security-audit schedule is established by this policy.
 
 ### Dependency Security
 
-LogXide minimizes external dependencies:
-
-- **Runtime Dependencies**: None (only Python standard library)
-- **Build Dependencies**: Carefully vetted (PyO3, Tokio, Chrono)
-- **Security Audits**: Regular security audits of dependencies
+`pyproject.toml` declares no required Python package dependencies, but the native
+extension uses Rust dependencies listed in `Cargo.toml` and pinned in `Cargo.lock`.
+Optional integrations add their own dependencies. Review advisories for the full
+dependency set; a configured `cargo audit` check is not a comprehensive audit or a
+claim that dependencies have been independently vetted.
 
 ### Vulnerability Disclosure
 
-When we fix security vulnerabilities:
-
-1. **Private Fix**: We develop and test the fix privately
-2. **Coordinated Disclosure**: We coordinate with the reporter
-3. **Public Advisory**: We publish a security advisory
-4. **CVE Assignment**: We request CVE assignment if applicable
-5. **Patch Release**: We release a patch with the fix
+Discuss private handling, disclosure timing, attribution, and any advisory or CVE
+with the maintainer for the specific report. This policy does not promise a
+particular disclosure workflow or CVE assignment.
 
 ## Security Updates
 
 ### Notification Methods
 
-Stay informed about security updates:
+Check [repository releases](https://github.com/Indosaram/logxide/releases) and
+[`CHANGELOG.md`](CHANGELOG.md) for published changes. No dedicated security
+mailing list or security RSS feed is declared here.
 
-- **GitHub Security Advisories**: Watch our repository for security advisories
-- **Mailing List**: Subscribe to our security mailing list
-- **RSS Feed**: Monitor our security RSS feed
-- **Package Managers**: Keep your package manager updated
+### Updating Dependencies
 
-### Automatic Updates
-
-For automatic security updates:
+The following are manual update commands, not an automatic security-update
+service. Use the command for your environment, review the resulting version and
+lockfile, and test compatibility before deployment:
 
 ```bash
-# Use dependabot or similar tools
+# For a pip-managed environment
 pip install --upgrade logxide
 
 # Or use pipenv
@@ -219,18 +247,10 @@ poetry update logxide
 
 For security-related questions or concerns:
 
-- **Email**: security@logxide.example.com
-- **Response Time**: 48 hours for acknowledgment
-- **PGP Key**: Available on request for encrypted communication
-
-## Security Hall of Fame
-
-We thank the following security researchers for their contributions:
-
-- [Name] - [Vulnerability] - [Date]
-- [Name] - [Vulnerability] - [Date]
-
-(We will add contributors as we receive security reports)
+- **Maintainer email**: freedomzero91@gmail.com, as declared in `pyproject.toml`;
+  delivery is unverified.
+- **Encrypted reporting**: No PGP key is published in this policy. Agree on a
+  suitable channel before sending sensitive data.
 
 ---
 
