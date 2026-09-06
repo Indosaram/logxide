@@ -45,7 +45,7 @@ _check_python_version()
 
 from . import logxide
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 from . import logxide as _logxide_ext
 from .compat_functions import (

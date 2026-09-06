@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The current repository version is **0.2.2**, as declared in `pyproject.toml`.
+The current repository version is **0.3.0**, as declared in `pyproject.toml`.
 This policy does not establish a guaranteed security-support period or a backport
 commitment for any release line. Include the affected version in your report;
 maintainers will need to determine which releases require a fix.
