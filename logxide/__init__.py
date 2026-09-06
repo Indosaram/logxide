@@ -197,3 +197,14 @@ except ImportError:
 if "pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ:
     _install()
     sys.modules["logging"] = logging
+
+
+def __getattr__(name: str):
+    try:
+        return getattr(logging, name)
+    except AttributeError:
+        raise AttributeError(f"module 'logxide' has no attribute {name!r}") from None
+
+
+def __dir__():
+    return sorted(set(globals().keys()) | set(dir(logging)))

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Preserve stdlib `logging` attributes and introspection when shadowing.** `_LoggingModule`
+  dynamically delegates unhandled attributes and `__dir__` to the standard library `logging`
+  module, ensuring third-party libraries (e.g., `joblib`, `cloudpickle`) importing after
+  `logxide` find internal classes and helpers such as `RootLogger`, `PlaceHolder`, and `Manager`.
+  Package-level lookups on `logxide` also provide graceful attribute fallback.
 - **`StreamHandler` and `LoggerAdapter` are subscriptable again.** cpython's
   `Lib/logging/__init__.py` gives both classes
   `__class_getitem__ = classmethod(GenericAlias)`; logxide's replacements did
@@ -20,15 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is not subscriptable either.
 
 ## [0.3.0] - 2026-09-05
-  `__class_getitem__ = classmethod(GenericAlias)`; logxide's replacements did
-  not, so `logging.LoggerAdapter[...]` raised
-  `TypeError: type 'LoggerAdapter' is not subscriptable` once
-  `sys.modules["logging"]` had been swapped. websockets >= 17.0 evaluates
-  `logging.LoggerAdapter[Any]` at import time (16.0 kept it behind
-  `TYPE_CHECKING`), so importing websockets — or anything that imports it,
-  such as Sanic — failed outright. `Logger` is left alone: stdlib's `Logger`
-  is not subscriptable either.
->>>>>>> e18fb0f (fix(compat): restore __class_getitem__ on StreamHandler and LoggerAdapter)
 
 ## [0.2.2] - 2026-07-14
 

@@ -176,7 +176,15 @@ class _LoggingModule(types.ModuleType):
         self.handlers.TimedRotatingFileHandler = TimedRotatingFileHandler
 
     def __getattr__(self, name):
-        return getattr(_std_logging, name)
+        try:
+            return getattr(_std_logging, name)
+        except AttributeError:
+            raise AttributeError(
+                f"module 'logging' has no attribute {name!r}"
+            ) from None
+
+    def __dir__(self):
+        return sorted(set(super().__dir__()) | set(dir(_std_logging)))
 
     def getLogger(self, name=None):
         if not hasattr(_std_logging, "_original_getLogger"):
