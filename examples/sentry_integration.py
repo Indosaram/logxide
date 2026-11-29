@@ -130,7 +130,7 @@ def demo_structured_logging():
 
     # Add user context to Sentry
     with sentry_sdk.new_scope() as scope:
-        scope.user = {"id": "123", "username": "alice", "email": "alice@example.com"}
+        scope.set_user({"id": "123", "username": "alice", "email": "alice@example.com"})
         scope.set_tag("component", "user_management")
 
         # These logs will include the user context

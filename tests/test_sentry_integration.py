@@ -32,7 +32,7 @@ class TestSentryHandlerUnit:
     def setup_teardown(self):
         """Setup and teardown for each test."""
         # Store original sentry state
-        global_scope = sentry_sdk.get_global_scope()
+        global_scope = sentry_sdk.Scope.get_global_scope()
         original_client = global_scope.client
         yield
         # Close any client created during the test to avoid leaking background threads
@@ -189,7 +189,7 @@ class TestAutoConfigurationUnit:
     def setup_teardown(self):
         """Setup and teardown for each test."""
         # Store original sentry state
-        global_scope = sentry_sdk.get_global_scope()
+        global_scope = sentry_sdk.Scope.get_global_scope()
         original_client = global_scope.client
         yield
         # Close any client created during the test to avoid leaking background threads
@@ -244,7 +244,7 @@ class TestLogXideIntegrationUnit:
     def setup_teardown(self):
         """Setup and teardown for each test."""
         # Store original sentry state
-        global_scope = sentry_sdk.get_global_scope()
+        global_scope = sentry_sdk.Scope.get_global_scope()
         original_client = global_scope.client
         yield
         # Close any client created during the test to avoid leaking background threads
@@ -590,7 +590,7 @@ class TestSentryIntegration:
         """Test behavior when Sentry is not configured."""
         # Clear any existing Sentry configuration
         sentry_sdk.get_client().close()
-        sentry_sdk.get_global_scope().set_client(None)
+        sentry_sdk.Scope.get_global_scope().set_client(None)
         with sentry_sdk.new_scope():
             from logxide.sentry_integration import SentryHandler
 
@@ -677,7 +677,7 @@ class TestSentryIntegrationEnd2End:
     @pytest.fixture(autouse=True)
     def setup_teardown(self):
         """Setup and teardown for each test."""
-        global_scope = sentry_sdk.get_global_scope()
+        global_scope = sentry_sdk.Scope.get_global_scope()
         original_client = global_scope.client
         yield
         if global_scope.client is not original_client:
