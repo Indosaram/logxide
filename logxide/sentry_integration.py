@@ -45,12 +45,7 @@ class SentryHandler(Handler):
             self._sentry_sdk = sentry_sdk
 
             # Check if Sentry is actually configured
-            hub = sentry_sdk.Hub.current
-            if hub.client is not None:
-                self._sentry_available = True
-            else:
-                # Sentry SDK is available but not configured
-                self._sentry_available = False
+            self._sentry_available = sentry_sdk.is_initialized()
 
         except ImportError:
             # Sentry SDK is not installed
@@ -125,7 +120,7 @@ class SentryHandler(Handler):
             tags["process"] = str(record.process)
 
         # Send the event
-        with self._sentry_sdk.configure_scope() as scope:
+        with self._sentry_sdk.new_scope() as scope:
             # Set tags
             for key, value in tags.items():
                 scope.set_tag(key, value)
@@ -135,7 +130,7 @@ class SentryHandler(Handler):
                 scope.set_extra(key, value)
 
             # Set level
-            scope.level = sentry_level
+            scope.set_level(sentry_level)
 
             # Check if this is an exception record
             if hasattr(record, "exc_info") and record.exc_info:
@@ -292,8 +287,7 @@ def auto_configure_sentry(enable: bool | None = None) -> SentryHandler | None:
         import sentry_sdk
 
         # Check if Sentry is configured
-        hub = sentry_sdk.Hub.current
-        if hub.client is None and enable is not True:
+        if not sentry_sdk.is_initialized() and enable is not True:
             # Sentry SDK available but not configured, and not explicitly enabled
             return None
 

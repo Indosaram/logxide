@@ -139,7 +139,7 @@ def _is_executable(code: str) -> bool:
     if "if __name__" in code:
         return False
     # Sentry scope usage (needs active sentry client)
-    if "configure_scope" in code or "start_transaction" in code:
+    if "new_scope" in code or "configure_scope" in code or "start_transaction" in code:
         return False
     # SentryHandler.is_available check (needs Sentry configured)
     if "is_available" in code:

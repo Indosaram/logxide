@@ -32,19 +32,13 @@ class TestSentryHandlerUnit:
     def setup_teardown(self):
         """Setup and teardown for each test."""
         # Store original sentry state
-        original_client = sentry_sdk.Hub.current.client
+        global_scope = sentry_sdk.get_global_scope()
+        original_client = global_scope.client
         yield
         # Close any client created during the test to avoid leaking background threads
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-
-        # Restore original sentry state
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            # Clear any test client
-            sentry_sdk.Hub.current.bind_client(None)
+        if global_scope.client is not original_client:
+            global_scope.client.close()
+            global_scope.set_client(original_client)
 
     @pytest.fixture
     def mock_record(self):
@@ -195,19 +189,13 @@ class TestAutoConfigurationUnit:
     def setup_teardown(self):
         """Setup and teardown for each test."""
         # Store original sentry state
-        original_client = sentry_sdk.Hub.current.client
+        global_scope = sentry_sdk.get_global_scope()
+        original_client = global_scope.client
         yield
-        # Close any client created during the test
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-
-        # Restore original sentry state
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            # Clear any test client
-            sentry_sdk.Hub.current.bind_client(None)
+        # Close any client created during the test to avoid leaking background threads
+        if global_scope.client is not original_client:
+            global_scope.client.close()
+            global_scope.set_client(original_client)
 
     def test_auto_configure_without_sentry_sdk(self):
         """Test auto-configuration when sentry-sdk is not installed."""
@@ -256,19 +244,13 @@ class TestLogXideIntegrationUnit:
     def setup_teardown(self):
         """Setup and teardown for each test."""
         # Store original sentry state
-        original_client = sentry_sdk.Hub.current.client
+        global_scope = sentry_sdk.get_global_scope()
+        original_client = global_scope.client
         yield
-        # Close any client created during the test
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-
-        # Restore original sentry state
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            # Clear any test client
-            sentry_sdk.Hub.current.bind_client(None)
+        # Close any client created during the test to avoid leaking background threads
+        if global_scope.client is not original_client:
+            global_scope.client.close()
+            global_scope.set_client(original_client)
 
     def test_install_with_sentry_auto_detection(self):
         """Test that install() auto-detects and configures Sentry."""
@@ -360,9 +342,7 @@ class TestSentryIntegration:
         )
         yield events
         # Cleanup
-        client = sentry_sdk.Hub.current.client
-        if client:
-            client.close()
+        sentry_sdk.get_client().close()
 
     def test_basic_error_capture(self, sentry_init):
         """Test that basic errors are captured correctly."""
@@ -609,14 +589,9 @@ class TestSentryIntegration:
     def test_no_sentry_configured(self):
         """Test behavior when Sentry is not configured."""
         # Clear any existing Sentry configuration
-        hub = sentry_sdk.Hub.current
-        if hub.client:
-            hub.client.close()
-        # Use push_scope to create a new hub with no client
-        with sentry_sdk.push_scope() as scope:
-            # Clear all client references
-            sentry_sdk.Hub.current.bind_client(None)
-
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+        with sentry_sdk.new_scope():
             from logxide.sentry_integration import SentryHandler
 
             handler = SentryHandler()
@@ -661,9 +636,7 @@ class TestSentryIntegration:
         assert handler is None
 
         # Cleanup
-        client = sentry_sdk.Hub.current.client
-        if client:
-            client.close()
+        sentry_sdk.get_client().close()
 
     def test_integration_with_logxide(self, sentry_init):
         """Test full integration with LogXide logging."""
@@ -704,15 +677,12 @@ class TestSentryIntegrationEnd2End:
     @pytest.fixture(autouse=True)
     def setup_teardown(self):
         """Setup and teardown for each test."""
-        original_client = sentry_sdk.Hub.current.client
+        global_scope = sentry_sdk.get_global_scope()
+        original_client = global_scope.client
         yield
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            sentry_sdk.Hub.current.bind_client(None)
+        if global_scope.client is not original_client:
+            global_scope.client.close()
+            global_scope.set_client(original_client)
 
     def test_real_sentry_integration(self):
         """Test with real sentry-sdk."""
