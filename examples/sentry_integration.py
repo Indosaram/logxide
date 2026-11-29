@@ -129,8 +129,8 @@ def demo_structured_logging():
     print("=== Structured Logging Demo ===")
 
     # Add user context to Sentry
-    with sentry_sdk.configure_scope() as scope:
-        scope.user = {"id": "123", "username": "alice", "email": "alice@example.com"}
+    with sentry_sdk.new_scope() as scope:
+        scope.set_user({"id": "123", "username": "alice", "email": "alice@example.com"})
         scope.set_tag("component", "user_management")
 
         # These logs will include the user context
@@ -139,7 +139,7 @@ def demo_structured_logging():
 
     # Database operation with custom context
     operation_id = "db_op_456"
-    with sentry_sdk.configure_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         scope.set_extra("operation_id", operation_id)
         scope.set_extra("table", "users")
         scope.set_tag("database", "postgresql")
@@ -162,7 +162,7 @@ def demo_api_error_tracking():
     ]
 
     for endpoint in endpoints:
-        with sentry_sdk.configure_scope() as scope:
+        with sentry_sdk.new_scope() as scope:
             scope.set_tag("endpoint", endpoint["path"])
             scope.set_tag("method", endpoint["method"])
             scope.set_extra("status_code", endpoint["status"])
@@ -199,7 +199,7 @@ def demo_performance_monitoring():
 
         duration = op["duration"]  # Use predefined duration for demo
 
-        with sentry_sdk.configure_scope() as scope:
+        with sentry_sdk.new_scope() as scope:
             scope.set_extra("operation", op["name"])
             scope.set_extra("duration_seconds", duration)
 
@@ -252,7 +252,7 @@ def demo_framework_integration():
     # Simulate Flask request handling
     request_logger = logging.getLogger("flask.request")
 
-    with sentry_sdk.configure_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         scope.set_tag("framework", "flask")
         scope.set_extra("request_id", "req_789")
         scope.set_extra("user_agent", "Mozilla/5.0 ...")
@@ -263,7 +263,7 @@ def demo_framework_integration():
     # Simulate Django model error
     django_logger = logging.getLogger("django.request")
 
-    with sentry_sdk.configure_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         scope.set_tag("framework", "django")
         scope.set_extra("view", "UserDetailView")
         scope.set_extra("model", "User")
@@ -273,7 +273,7 @@ def demo_framework_integration():
     # Simulate FastAPI dependency error
     fastapi_logger = logging.getLogger("fastapi.dependencies")
 
-    with sentry_sdk.configure_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         scope.set_tag("framework", "fastapi")
         scope.set_extra("endpoint", "/api/v1/users")
         scope.set_extra("dependency", "get_current_user")
@@ -294,7 +294,7 @@ def demo_batch_processing():
     batch_id = "batch_2024_001"
     total_items = 100
 
-    with sentry_sdk.configure_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         scope.set_tag("batch_id", batch_id)
         scope.set_extra("total_items", total_items)
 
@@ -302,7 +302,7 @@ def demo_batch_processing():
         failed_items = [15, 32, 67, 89]
 
         for item_id in failed_items:
-            with sentry_sdk.configure_scope() as item_scope:
+            with sentry_sdk.new_scope() as item_scope:
                 item_scope.set_extra("item_id", item_id)
                 item_scope.set_extra("batch_progress", f"{item_id}/{total_items}")
 

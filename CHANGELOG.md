@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Sentry integration works with `sentry-sdk` 3.0**, which removed `Hub` and
+  `configure_scope`. The minimum supported `sentry-sdk` is now 2.0.
 - **Preserve stdlib `logging` attributes and introspection when shadowing.** `_LoggingModule`
   dynamically delegates unhandled attributes and `__dir__` to the standard library `logging`
   module, ensuring third-party libraries (e.g., `joblib`, `cloudpickle`) importing after
