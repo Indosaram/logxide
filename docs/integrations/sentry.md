@@ -19,6 +19,7 @@ LogXide automatically detects and integrates with Sentry when you configure it:
 ```python
 # 1. Configure Sentry as usual
 import sentry_sdk
+
 sentry_sdk.init(
     dsn="https://your-dsn@sentry.io/project-id",
     environment="production",
@@ -53,12 +54,12 @@ For more control, you can manually configure the Sentry handler:
 from logxide import logging, SentryHandler
 
 # Create a logger
-logger = logging.getLogger('myapp')
+logger = logging.getLogger("myapp")
 
 # Create and configure Sentry handler
 sentry_handler = SentryHandler(
     level=logging.ERROR,  # Only send ERROR and above
-    with_breadcrumbs=False  # Disable breadcrumbs
+    with_breadcrumbs=False,  # Disable breadcrumbs
 )
 
 # Add handler to logger
@@ -97,11 +98,10 @@ LogXide automatically includes rich context in Sentry events:
 
 ```python
 # Context is automatically included
-logger.error("Database connection failed", extra={
-    "database": "production",
-    "host": "db.example.com",
-    "retry_count": 3
-})
+logger.error(
+    "Database connection failed",
+    extra={"database": "production", "host": "db.example.com", "retry_count": 3},
+)
 ```
 
 The following context is automatically captured:
@@ -130,11 +130,7 @@ with sentry_sdk.isolation_scope() as scope:
     logger.error("Payment processing failed")
 
 # Add breadcrumbs for debugging
-sentry_sdk.add_breadcrumb(
-    message="User clicked checkout",
-    category="ui",
-    level="info"
-)
+sentry_sdk.add_breadcrumb(message="User clicked checkout", category="ui", level="info")
 logger.error("Checkout failed")  # Breadcrumb trail included
 ```
 
@@ -186,10 +182,12 @@ cannot forward the same message.
 ```python
 from logxide import SentryHandler, getLogger, logging
 
+
 class SensitiveDataFilter(logging.Filter):
     def filter(self, record):
         # Check the rendered message, including %-format arguments.
-        return 'password' not in record.getMessage().lower()
+        return "password" not in record.getMessage().lower()
+
 
 logger = getLogger("myapp.sentry.filtered")
 logger.setLevel(logging.WARNING)
@@ -221,12 +219,15 @@ logger.critical("Database connection lost")  # Critical to Sentry
 
 ```python
 # Include relevant context
-logger.error("Order processing failed", extra={
-    "order_id": order.id,
-    "user_id": user.id,
-    "payment_method": order.payment_method,
-    "error_code": "PAYMENT_DECLINED"
-})
+logger.error(
+    "Order processing failed",
+    extra={
+        "order_id": order.id,
+        "user_id": user.id,
+        "payment_method": order.payment_method,
+        "error_code": "PAYMENT_DECLINED",
+    },
+)
 ```
 
 ### 3. Use Exception Logging
@@ -236,20 +237,17 @@ try:
     process_order(order)
 except ProcessingError as e:
     # Use exception() to include stack trace
-    logger.exception("Order processing failed: %s", e, extra={
-        "order_id": order.id
-    })
+    logger.exception("Order processing failed: %s", e, extra={"order_id": order.id})
 ```
 
 ### 4. Group Related Errors
 
 ```python
 # Use consistent messages for grouping in Sentry
-logger.error("Database query timeout", extra={
-    "query": str(query),
-    "duration": query_time,
-    "table": "orders"
-})
+logger.error(
+    "Database query timeout",
+    extra={"query": str(query), "duration": query_time, "table": "orders"},
+)
 ```
 
 ## Performance Considerations
@@ -264,6 +262,7 @@ logger.error("Error message")  # Sent async to Sentry
 
 # Force synchronous flush if needed
 import sentry_sdk
+
 sentry_sdk.flush()  # Wait for all events to be sent
 ```
 
@@ -299,12 +298,14 @@ from logxide import logging  # Auto-detects Sentry config
 1. **Check Sentry Configuration**:
    ```python
    import sentry_sdk
+
    print(sentry_sdk.is_initialized())  # Should be True
    ```
 
 2. **Verify Handler is Active**:
    ```python
    from logxide import SentryHandler
+
    handler = SentryHandler()
    print(handler.is_available)  # Should be True
    ```
@@ -327,9 +328,11 @@ from logxide import logging  # Auto-detects Sentry config
 ```python
 # Test script
 import sentry_sdk
+
 sentry_sdk.init(dsn="your-dsn")
 
 from logxide import logging
+
 logger = logging.getLogger("test")
 
 # Test different levels
@@ -355,16 +358,14 @@ print("Check your Sentry dashboard!")
 import sentry_sdk
 from sentry_sdk.integrations.flask import FlaskIntegration
 
-sentry_sdk.init(
-    dsn="your-dsn",
-    integrations=[FlaskIntegration()]
-)
+sentry_sdk.init(dsn="your-dsn", integrations=[FlaskIntegration()])
 
 from flask import Flask
 from logxide import logging
 
 app = Flask(__name__)
 logger = logging.getLogger(__name__)
+
 
 @app.errorhandler(500)
 def handle_error(error):
@@ -379,14 +380,13 @@ def handle_error(error):
 import sentry_sdk
 from sentry_sdk.integrations.django import DjangoIntegration
 
-sentry_sdk.init(
-    dsn="your-dsn",
-    integrations=[DjangoIntegration()]
-)
+sentry_sdk.init(dsn="your-dsn", integrations=[DjangoIntegration()])
 
 # Use LogXide in your views
 from logxide import logging
+
 logger = logging.getLogger(__name__)
+
 
 def my_view(request):
     logger.info("View accessed")  # Not sent to Sentry
@@ -410,13 +410,11 @@ app.add_middleware(SentryAsgiMiddleware)
 
 logger = logging.getLogger(__name__)
 
+
 @app.exception_handler(Exception)
 async def exception_handler(request, exc):
     logger.exception("Unhandled exception", exc_info=exc)
-    return JSONResponse(
-        status_code=500,
-        content={"error": "Internal server error"}
-    )
+    return JSONResponse(status_code=500, content={"error": "Internal server error"})
 ```
 
 ## Advanced Usage
@@ -426,15 +424,13 @@ async def exception_handler(request, exc):
 ```python
 def process_event(event, hint):
     # Modify event before sending to Sentry
-    if 'user' in event:
+    if "user" in event:
         # Anonymize user data
-        event['user']['id'] = hash(event['user'].get('id', ''))
+        event["user"]["id"] = hash(event["user"].get("id", ""))
     return event
 
-sentry_sdk.init(
-    dsn="your-dsn",
-    before_send=process_event
-)
+
+sentry_sdk.init(dsn="your-dsn", before_send=process_event)
 ```
 
 ### Performance Monitoring
@@ -462,10 +458,13 @@ with sentry_sdk.start_transaction(op="process", name="order_processing"):
 
 ```python
 # Don't log sensitive information
-logger.error("Login failed for user", extra={
-    "username": user.username,
-    # Don't include: "password": user.password
-})
+logger.error(
+    "Login failed for user",
+    extra={
+        "username": user.username,
+        # Don't include: "password": user.password
+    },
+)
 
 # Use Sentry's data scrubbing
 sentry_sdk.init(

@@ -38,7 +38,7 @@ All handlers listed below are Rust-native implementations, accessed via `from lo
 # notest
 from logxide import FileHandler
 
-handler = FileHandler('app.log', mode='a')
+handler = FileHandler("app.log", mode="a")
 handler.setLevel(logging.INFO)
 handler.setFormatter(formatter)
 ```
@@ -90,9 +90,9 @@ handler = StreamHandler()  # stderr, native fast path
 from logxide import RotatingFileHandler
 
 handler = RotatingFileHandler(
-    'app.log',
+    "app.log",
     maxBytes=10_485_760,  # 10 MB
-    backupCount=5
+    backupCount=5,
 )
 ```
 
@@ -213,10 +213,10 @@ logger.addHandler(handler)
 logger.info("test message")
 
 # Access captured records
-handler.records          # List of LogRecord objects
-handler.text             # "test_logger INFO test message\n..."
-handler.record_tuples    # [("test_logger", 20, "test message")]
-handler.clear()          # Clear all captured records
+handler.records  # List of LogRecord objects
+handler.text  # "test_logger INFO test message\n..."
+handler.record_tuples  # [("test_logger", 20, "test message")]
+handler.clear()  # Clear all captured records
 ```
 
 | Property / Method | Type | Description |
@@ -231,10 +231,7 @@ handler.clear()          # Clear all captured records
 ```python
 from logxide.sentry_integration import SentryHandler  # notest
 
-handler = SentryHandler(
-    level=logging.WARNING,
-    with_breadcrumbs=True
-)
+handler = SentryHandler(level=logging.WARNING, with_breadcrumbs=True)
 ```
 
 Requires `pip install logxide[sentry]` or `uv add logxide[sentry]`.
@@ -262,9 +259,7 @@ handler = NullHandler()  # Discards all log records
 # notest
 from logxide import logging
 
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 ```
 
 !!! note "asctime differences on the direct Rust formatter"
@@ -278,9 +273,9 @@ logging.basicConfig(
 # notest
 from logxide import Formatter, FileHandler
 
-handler = FileHandler('app.log')
+handler = FileHandler("app.log")
 # Brace and dollar styles run on the Python dispatch path (not the native fast path)
-handler.setFormatter(Formatter('{levelname}:{name}:{message}', style='{'))
+handler.setFormatter(Formatter("{levelname}:{name}:{message}", style="{"))
 ```
 
 ```python
@@ -288,7 +283,7 @@ handler.setFormatter(Formatter('{levelname}:{name}:{message}', style='{'))
 from logxide import Formatter, StreamHandler
 
 handler = StreamHandler()
-handler.setFormatter(Formatter('${levelname}:${name}:${message}', style='$'))
+handler.setFormatter(Formatter("${levelname}:${name}:${message}", style="$"))
 ```
 
 !!! note "Direct ANSI Color Support"
@@ -394,6 +389,7 @@ LogXide provides a built-in pytest plugin (auto-registered via entry point) that
 
 ```python
 # No setup required — automatically available when logxide is installed
+
 
 def test_example(caplog):
     logger = logging.getLogger("test")

@@ -57,9 +57,10 @@ When you import logxide (outside of pytest), it performs two key actions:
 
     ```python
     # Correct order
-    from logxide import logging      # 1. Import logxide first
-    from flask import Flask          # 2. Then import framework
-    app = Flask(__name__)            # 3. Then initialize
+    from logxide import logging  # 1. Import logxide first
+    from flask import Flask  # 2. Then import framework
+
+    app = Flask(__name__)  # 3. Then initialize
     ```
 
 !!! warning "Handler Migration on Import"
@@ -123,16 +124,16 @@ from flask import Flask
 app = Flask(__name__)
 
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 
 logger = logging.getLogger(__name__)
 
-@app.route('/')
+
+@app.route("/")
 def hello():
-    logger.info('Hello endpoint accessed')
-    return {'message': 'Hello from Flask!'}
+    logger.info("Hello endpoint accessed")
+    return {"message": "Hello from Flask!"}
 ```
 
 **What works:**
@@ -161,36 +162,37 @@ from logxide import logging
 
 import os
 from django.core.wsgi import get_wsgi_application
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'myapp.settings')
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "myapp.settings")
 application = get_wsgi_application()
 ```
 
 ```python
 # settings.py
 LOGGING = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'verbose': {
-            'format': '{asctime} - {name} - {levelname} - {message}',
-            'style': '{',
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "verbose": {
+            "format": "{asctime} - {name} - {levelname} - {message}",
+            "style": "{",
         },
     },
-    'handlers': {
-        'console': {
-            'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "verbose",
         },
     },
-    'root': {
-        'handlers': ['console'],
-        'level': 'INFO',
+    "root": {
+        "handlers": ["console"],
+        "level": "INFO",
     },
-    'loggers': {
-        'django': {
-            'handlers': ['console'],
-            'level': 'INFO',
-            'propagate': False,
+    "loggers": {
+        "django": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
         },
     },
 }
@@ -229,11 +231,11 @@ from fastapi import FastAPI
 app = FastAPI()
 
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 
 logger = logging.getLogger(__name__)
+
 
 @app.get("/")
 async def root():
@@ -273,9 +275,9 @@ from logxide import logging
 import requests
 
 # Enable urllib3 debug logging to see connection details
-logging.getLogger('urllib3').setLevel(logging.DEBUG)
+logging.getLogger("urllib3").setLevel(logging.DEBUG)
 
-response = requests.get('https://example.com')
+response = requests.get("https://example.com")
 # urllib3 connection logs automatically captured by logxide
 ```
 
@@ -301,11 +303,12 @@ import asyncio
 from logxide import logging
 import httpx
 
-logging.getLogger('httpx').setLevel(logging.DEBUG)
+logging.getLogger("httpx").setLevel(logging.DEBUG)
+
 
 async def main():
     async with httpx.AsyncClient() as client:
-        response = await client.get('https://example.com')
+        response = await client.get("https://example.com")
 ```
 
 ---
@@ -331,9 +334,9 @@ from logxide import logging
 from sqlalchemy import create_engine, text
 
 # Enable SQL query logging
-logging.getLogger('sqlalchemy.engine').setLevel(logging.INFO)
+logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
 
-engine = create_engine('sqlite:///:memory:', echo=True)
+engine = create_engine("sqlite:///:memory:", echo=True)
 
 with engine.connect() as conn:
     conn.execute(text("SELECT 1"))
@@ -367,8 +370,7 @@ Gunicorn uses `logging.getLogger("gunicorn.error")` and `logging.getLogger("guni
 from logxide import logging
 
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 ```
 
@@ -394,14 +396,15 @@ from logxide import logging
 from celery import Celery
 from celery.signals import setup_logging
 
-app = Celery('myapp')
+app = Celery("myapp")
+
 
 @setup_logging.connect
 def configure_logging(**kwargs):
     """Prevent Celery from hijacking the root logger."""
     logging.basicConfig(
         level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 ```
 
@@ -434,10 +437,10 @@ from logxide import logging
 import boto3
 
 # Silence verbose botocore logging
-logging.getLogger('botocore').setLevel(logging.WARNING)
+logging.getLogger("botocore").setLevel(logging.WARNING)
 
 # Or enable debug for troubleshooting
-logging.getLogger('botocore.endpoint').setLevel(logging.DEBUG)
+logging.getLogger("botocore.endpoint").setLevel(logging.DEBUG)
 ```
 
 !!! warning "Wire Logging Security"
@@ -459,6 +462,7 @@ pip install logxide[sentry]
 
 ```python
 import sentry_sdk
+
 sentry_sdk.init(dsn="https://your-dsn@sentry.io/project-id")
 
 from logxide import logging
@@ -520,7 +524,7 @@ handler = HTTPHandler(
     transform_callback=lambda records: [
         {"event": r["msg"], "level": r["levelname"], "timestamp": r["asctime"]}
         for r in records
-    ]
+    ],
 )
 ```
 
@@ -544,7 +548,7 @@ handler = HTTPHandler(
             {"msg": r["msg"], "level": r["levelname"], "logger": r["name"]}
             for r in records
         ]
-    }
+    },
 )
 ```
 
@@ -564,10 +568,10 @@ LogXide intentionally **skips** `sys.modules` replacement when pytest is detecte
 def test_logging(caplog_logxide):
     from logxide import logging
 
-    logger = logging.getLogger('test')
-    logger.info('test message')
+    logger = logging.getLogger("test")
+    logger.info("test message")
 
-    assert 'test message' in caplog_logxide.text
+    assert "test message" in caplog_logxide.text
 ```
 
 **What works:**
@@ -598,19 +602,18 @@ import tempfile
 import os
 from logxide import logging
 
+
 class TestMyApp(unittest.TestCase):
     def test_logging_output(self):
-        with tempfile.NamedTemporaryFile(
-            mode='r', suffix='.log', delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="r", suffix=".log", delete=False) as f:
             logging.basicConfig(filename=f.name, level=logging.INFO)
-            logger = logging.getLogger('test')
-            logger.info('test message')
+            logger = logging.getLogger("test")
+            logger.info("test message")
             logging.flush()
 
             f.seek(0)
             content = f.read()
-            self.assertIn('test message', content)
+            self.assertIn("test message", content)
             os.unlink(f.name)
 ```
 

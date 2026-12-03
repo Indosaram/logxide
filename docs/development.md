@@ -129,6 +129,7 @@ pytest tests/test_optimizations.py
 import pytest
 from logxide import logging
 
+
 def test_basic_logging():
     """Test basic logging functionality."""
     logging.basicConfig(level=logging.INFO)
@@ -140,11 +141,13 @@ def test_basic_logging():
     # Ensure all messages are processed
     logging.flush()
 
+
 @pytest.mark.threading
 def test_thread_safety():
     """Test thread safety."""
     # Threading test code
     pass
+
 
 @pytest.mark.slow
 def test_performance():

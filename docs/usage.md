@@ -6,12 +6,11 @@
 from logxide import logging
 
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 
-logger = logging.getLogger('myapp')
-logger.info('Hello from LogXide!')
+logger = logging.getLogger("myapp")
+logger.info("Hello from LogXide!")
 ```
 
 ## Basic Usage
@@ -22,14 +21,13 @@ LogXide provides a familiar API similar to Python's logging module:
 from logxide import logging
 
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 
-logger = logging.getLogger('myapp')
-logger.info('Hello from LogXide!')
-logger.warning('This is a warning')
-logger.error('This is an error')
+logger = logging.getLogger("myapp")
+logger.info("Hello from LogXide!")
+logger.warning("This is a warning")
+logger.error("This is an error")
 ```
 
 ## Handler Usage
@@ -44,9 +42,9 @@ logging.basicConfig(level=logging.INFO)
 
 # File output
 logging.basicConfig(
-    filename='app.log',
+    filename="app.log",
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 ```
 
@@ -57,18 +55,18 @@ LogXide's Rust native handlers give the best throughput, but `addHandler()` also
 ```python
 from logxide import logging, FileHandler, StreamHandler, RotatingFileHandler
 
-logger = logging.getLogger('myapp')
+logger = logging.getLogger("myapp")
 
 # File handler
-handler = FileHandler('app.log')
+handler = FileHandler("app.log")
 handler.setLevel(logging.INFO)
 logger.addHandler(handler)
 
 # Rotating file handler
 rotating = RotatingFileHandler(
-    'app.log',
+    "app.log",
     maxBytes=10 * 1024 * 1024,  # 10MB
-    backupCount=5
+    backupCount=5,
 )
 logger.addHandler(rotating)
 
@@ -91,14 +89,12 @@ from logxide import HTTPHandler, OTLPHandler
 
 # HTTP log shipping
 http_handler = HTTPHandler(
-    url="https://logs.example.com",
-    global_context={"app": "myapp", "env": "production"}
+    url="https://logs.example.com", global_context={"app": "myapp", "env": "production"}
 )
 
 # OpenTelemetry OTLP
 otlp_handler = OTLPHandler(
-    url="http://localhost:4318/v1/logs",
-    service_name="my-service"
+    url="http://localhost:4318/v1/logs", service_name="my-service"
 )
 ```
 
@@ -110,13 +106,13 @@ otlp_handler = OTLPHandler(
 from logxide import logging, FileHandler
 import logging as stdlib
 
-logger = logging.getLogger('myapp')
+logger = logging.getLogger("myapp")
 
 # ⚠️ Accepted, but a foreign Python handler runs on the Python side (no fast-path GIL release)
-logger.addHandler(stdlib.FileHandler('app.log'))  # runs once, synchronously in Python
+logger.addHandler(stdlib.FileHandler("app.log"))  # runs once, synchronously in Python
 
 # ✅ PREFERRED — Use LogXide handlers for the fast path
-logger.addHandler(FileHandler('app.log'))
+logger.addHandler(FileHandler("app.log"))
 ```
 
 ### 2. StringIO capture: handler vs basicConfig
@@ -129,12 +125,12 @@ from logxide import logging, StreamHandler
 
 buf = io.StringIO()
 handler = StreamHandler(buf)  # stdlib path: capture works, native fast path does not
-logger = logging.getLogger('myapp')
+logger = logging.getLogger("myapp")
 logger.addHandler(handler)
 logger.setLevel(logging.INFO)
-logger.info('Test message')
+logger.info("Test message")
 handler.flush()
-assert 'Test message' in buf.getvalue()
+assert "Test message" in buf.getvalue()
 ```
 
 What doesn't work is passing a Python file-like object to `basicConfig(stream=...)`: the Rust backend only recognizes `sys.stdout` and `sys.stderr`, and anything else is served by stderr instead, so the StringIO stays empty. For `basicConfig`-based tests, log to a real file:
@@ -142,27 +138,28 @@ What doesn't work is passing a Python file-like object to `basicConfig(stream=..
 ```python
 # ✅ basicConfig capture: use a real file
 import tempfile
-with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.log') as f:
+
+with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".log") as f:
     logging.basicConfig(filename=f.name, level=logging.INFO, force=True)
-    logger.info('Test message')
+    logger.info("Test message")
     logging.flush()
     with open(f.name) as log_file:
-        assert 'Test message' in log_file.read()
+        assert "Test message" in log_file.read()
 ```
 
 ### 3. pytest caplog — Use `caplog_logxide` instead
 
 ```python
 # ❌ caplog fixture is not compatible with LogXide
-def test_with_caplog(caplog):
-    ...  # Won't capture LogXide output
+def test_with_caplog(caplog): ...  # Won't capture LogXide output
+
 
 # ✅ Use caplog_logxide fixture
 def test_logging(caplog_logxide):
-    logger = logging.getLogger('test')
-    logger.info('Test message')
-    assert 'Test message' in caplog_logxide.text
-    assert ('test', 20, 'Test message') in caplog_logxide.record_tuples
+    logger = logging.getLogger("test")
+    logger.info("Test message")
+    assert "Test message" in caplog_logxide.text
+    assert ("test", 20, "Test message") in caplog_logxide.record_tuples
 ```
 
 ## Advanced Formatting
@@ -170,8 +167,8 @@ def test_logging(caplog_logxide):
 ### Multi-threaded Format with Padding
 ```python
 logging.basicConfig(
-    format='[%(asctime)s] %(threadName)-10s | %(name)-15s | %(levelname)-8s | %(message)s',
-    datefmt='%H:%M:%S'
+    format="[%(asctime)s] %(threadName)-10s | %(name)-15s | %(levelname)-8s | %(message)s",
+    datefmt="%H:%M:%S",
 )
 ```
 
@@ -179,15 +176,15 @@ logging.basicConfig(
 ```python
 logging.basicConfig(
     format='{"timestamp":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","message":"%(message)s"}',
-    datefmt='%Y-%m-%dT%H:%M:%S'
+    datefmt="%Y-%m-%dT%H:%M:%S",
 )
 ```
 
 ### Production Format
 ```python
 logging.basicConfig(
-    format='%(asctime)s [%(process)d:%(thread)d] %(levelname)s %(name)s: %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
+    format="%(asctime)s [%(process)d:%(thread)d] %(levelname)s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 ```
 
@@ -197,15 +194,15 @@ logging.basicConfig(
 import threading
 from logxide import logging
 
-def worker(worker_id):
-    logging.set_thread_name(f'Worker-{worker_id}')
-    logger = logging.getLogger(f'worker.{worker_id}')
-    logger.info(f'Worker {worker_id} starting')
-    logger.info(f'Worker {worker_id} finished')
 
-logging.basicConfig(
-    format='%(threadName)-10s | %(name)s | %(message)s'
-)
+def worker(worker_id):
+    logging.set_thread_name(f"Worker-{worker_id}")
+    logger = logging.getLogger(f"worker.{worker_id}")
+    logger.info(f"Worker {worker_id} starting")
+    logger.info(f"Worker {worker_id} finished")
+
+
+logging.basicConfig(format="%(threadName)-10s | %(name)s | %(message)s")
 
 threads = [threading.Thread(target=worker, args=[i]) for i in range(3)]
 for t in threads:
@@ -252,7 +249,7 @@ for t in threads:
 Ensure all log messages are processed before program exit:
 
 ```python
-logger.info('Important message')
+logger.info("Important message")
 logging.flush()  # Drain the async queue and wait for the sink to acknowledge
 ```
 

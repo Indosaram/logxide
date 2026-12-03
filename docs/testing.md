@@ -9,6 +9,7 @@ LogXide includes a built-in pytest plugin that provides a `caplog` fixture autom
 ```python
 from logxide import logging
 
+
 def test_logging(caplog):
     logger = logging.getLogger("test")
     logger.addHandler(caplog.handler)
@@ -30,12 +31,14 @@ import pytest
 from logxide import logging
 from logxide.testing import LogCaptureFixture
 
+
 @pytest.fixture
 def caplog_logxide():
     fixture = LogCaptureFixture()
     fixture.set_level(logging.DEBUG)
     yield fixture
     fixture.clear()
+
 
 def test_example(caplog_logxide):
     logger = logging.getLogger("test")
@@ -73,6 +76,7 @@ For tests that don't use pytest fixtures, use the `capture_logs` context manager
 from logxide import logging
 from logxide.testing import capture_logs
 
+
 def test_without_fixture():
     logger = logging.getLogger("test")
 
@@ -95,10 +99,10 @@ logger.addHandler(handler)
 
 logger.info("Hello!")
 
-handler.records         # [LogRecord(...)]
-handler.text            # "test INFO Hello!\n"
-handler.record_tuples   # [("test", 20, "Hello!")]
-handler.clear()         # Reset for next test
+handler.records  # [LogRecord(...)]
+handler.text  # "test INFO Hello!\n"
+handler.record_tuples  # [("test", 20, "Hello!")]
+handler.clear()  # Reset for next test
 ```
 
 !!! tip "Performance"

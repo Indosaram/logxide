@@ -118,10 +118,12 @@ While LogXide is designed to be secure, be aware of these potential concerns:
 ```python
 import re
 
+
 def sanitize_log_input(input_string):
     """Remove potentially dangerous characters from log input."""
     # Remove control characters and non-printable characters
-    return re.sub(r'[\x00-\x1f\x7f-\x9f]', '', str(input_string))
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(input_string))
+
 
 # Usage
 logger.info("User input: %s", sanitize_log_input(user_input))
@@ -130,21 +132,19 @@ logger.info("User input: %s", sanitize_log_input(user_input))
 #### 2. Structured Logging
 ```python
 # Use structured logging to separate data from format
-logger.info("User action", extra={
-    'user_id': user_id,
-    'action': action,
-    'timestamp': timestamp
-})
+logger.info(
+    "User action", extra={"user_id": user_id, "action": action, "timestamp": timestamp}
+)
 ```
 
 #### 3. Log Level Management
 ```python
 # Use appropriate log levels
-logger.debug("Detailed debugging info")      # Development only
-logger.info("General information")           # Production safe
-logger.warning("Warning condition")          # Attention needed
-logger.error("Error condition")              # Requires action
-logger.critical("Critical condition")        # Immediate action required
+logger.debug("Detailed debugging info")  # Development only
+logger.info("General information")  # Production safe
+logger.warning("Warning condition")  # Attention needed
+logger.error("Error condition")  # Requires action
+logger.critical("Critical condition")  # Immediate action required
 ```
 
 #### 4. Sensitive Data Handling
@@ -173,9 +173,7 @@ from logxide.handlers import StreamHandler
 
 class SensitiveDataFilter:
     def filter(self, record):
-        record.msg = re.sub(
-            r"(?i)\b(password=)\S+", r"\1***", record.getMessage()
-        )
+        record.msg = re.sub(r"(?i)\b(password=)\S+", r"\1***", record.getMessage())
         record.args = ()
         return True
 
