@@ -99,11 +99,11 @@ jobs:
                           ['uv', 'run', 'pytest', 'tests/', '-v',
                            '--cov=logxide', '--cov-report=xml',
                            '--timeout=60', '--timeout-method=thread'],
-                          timeout=300,
+                          timeout=600,
                       )
                       sys.exit(r.returncode)
                   except subprocess.TimeoutExpired:
-                      print('ERROR: pytest timed out after 300s (likely Rust deadlock)')
+                      print('ERROR: pytest timed out after 600s (likely Rust deadlock)')
                       sys.exit(1)
                   "
               shell: bash

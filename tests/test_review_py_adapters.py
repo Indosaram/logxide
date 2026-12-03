@@ -3,7 +3,10 @@
 import copy
 import io
 import json
+import locale
 import logging as stdlib
+import os
+import socketserver
 import sys
 import threading
 from contextlib import closing
@@ -48,7 +51,14 @@ def http_sink():
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), RequestHandler)
+    class LoopbackHTTPServer(HTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = port
+
+    server = LoopbackHTTPServer(("127.0.0.1", 0), RequestHandler)
     server.timeout = 5
     worker = threading.Thread(target=server.handle_request)
     worker.start()
@@ -188,7 +198,7 @@ def test_c9_file_encoding_delay(tmp_path, kind, option):
         "mode": {"mode": "w"},
     }[option]
     if option == "mode":
-        path.write_text("old content\n")
+        path.write_text("old content\n", encoding="utf-8")
     handler = getattr(handlers, kind)(str(path), **options)
     with closing(handler):
         if option == "delay":
@@ -200,8 +210,8 @@ def test_c9_file_encoding_delay(tmp_path, kind, option):
         shared = record("caf\u00e9", ())
         handler.handle(shared)
         handler.flush()
-        encoding = options.get("encoding", "utf-8")
-        expected = "caf\u00e9\n".encode(
+        encoding = options.get("encoding") or locale.getencoding()
+        expected = f"caf\u00e9{os.linesep}".encode(
             encoding, errors=options.get("errors", "strict")
         )
         assert path.read_bytes() == expected
@@ -292,7 +302,7 @@ def test_c13_timed_public_api(tmp_path):
         assert not path.exists()
         handler.handle(record())
         handler.flush()
-        assert path.read_bytes() == b"hello world\n"
+        assert path.read_bytes() == f"hello world{os.linesep}".encode()
 
 
 @pytest.mark.parametrize(
@@ -324,7 +334,7 @@ def test_c13_timed_dictconfig(tmp_path, class_name):
         assert not path.exists()
         logger.info("configured %s", "receipt")
         handler.flush()
-        assert path.read_bytes() == b"configured receipt\n"
+        assert path.read_bytes() == f"configured receipt{os.linesep}".encode()
     finally:
         logxide.logxide.logging.getLogger(name).removeHandler(handler)
         logger.removeHandler(handler)
@@ -376,7 +386,7 @@ def test_c9_no_native_writer_for_python_options(monkeypatch, tmp_path):
             assert not path.exists()
             handler.handle(record())
             handler.flush()
-            assert path.read_bytes() == "hello world\n".encode("utf-16")
+            assert path.read_bytes() == f"hello world{os.linesep}".encode("utf-16")
 
 
 def test_c13_delayed_compressed_rollover_without_file(tmp_path):

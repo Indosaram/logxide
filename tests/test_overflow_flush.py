@@ -143,7 +143,14 @@ class Sink(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-with HTTPServer(('127.0.0.1', 0), Sink) as server:
+class LoopbackServer(HTTPServer):
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
+
+with LoopbackServer(('127.0.0.1', 0), Sink) as server:
     server.timeout = 5
     print(server.server_port, flush=True)
     assert k32.WaitForSingleObject(gate, 5000) == 0, 'Child timed out waiting for gate'
@@ -215,7 +222,14 @@ class Sink(BaseHTTPRequestHandler):
         self.end_headers()
     def log_message(self, *args):
         pass
-with HTTPServer(('127.0.0.1', 0), Sink) as server:
+class LoopbackServer(HTTPServer):
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
+
+with LoopbackServer(('127.0.0.1', 0), Sink) as server:
     server.timeout = 5
     print(server.server_port, flush=True)
     assert os.read(int(sys.argv[1]), 1) == b'!'

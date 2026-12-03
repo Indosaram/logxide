@@ -265,6 +265,7 @@ def _run_logxide_async(
     result: ScenarioResult, scenario: str, n: int, warmup: int
 ) -> None:
     """Async HTTP handler: durable (block) vs lossy (drop_newest) accounting."""
+    import socketserver
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -286,7 +287,14 @@ def _run_logxide_async(
         def log_message(self, *a):  # silence
             return
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Sink)
+    class _LoopbackHTTPServer(ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = port
+
+    srv = _LoopbackHTTPServer(("127.0.0.1", 0), _Sink)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
