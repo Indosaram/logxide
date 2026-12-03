@@ -210,7 +210,9 @@ def test_c9_file_encoding_delay(tmp_path, kind, option):
         shared = record("caf\u00e9", ())
         handler.handle(shared)
         handler.flush()
-        encoding = options.get("encoding") or locale.getencoding()
+        encoding = options.get("encoding") or (
+            "utf-8" if sys.flags.utf8_mode else locale.getencoding()
+        )
         expected = f"caf\u00e9{os.linesep}".encode(
             encoding, errors=options.get("errors", "strict")
         )
