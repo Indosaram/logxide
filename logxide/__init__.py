@@ -11,8 +11,16 @@ import sys
 
 def _check_python_version():
     import glob
+    import importlib.machinery
 
     package_dir = os.path.dirname(os.path.abspath(__file__))
+    valid_targets = tuple(
+        os.path.join(package_dir, f"logxide{suffix}")
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES
+    )
+    if any(os.path.exists(target) for target in valid_targets):
+        return
+
     extension_patterns = [
         os.path.join(package_dir, "logxide.*.so"),
         os.path.join(package_dir, "logxide.*.pyd"),
@@ -20,23 +28,33 @@ def _check_python_version():
     ]
     extension_file = None
     for pattern in extension_patterns:
-        matches = glob.glob(pattern)
+        matches = sorted(glob.glob(pattern))
         if matches:
             extension_file = matches[0]
             break
     if not extension_file:
         return
-    version_match = re.search(r"cpython-(\d)(\d+)(?:\d*)", extension_file)
+    version_match = re.search(r"cpython-(\d)(\d+)(t?)", extension_file)
     if version_match:
         major = int(version_match.group(1))
         minor = int(version_match.group(2)[:2])
+        abi_flag = version_match.group(3)
         compiled_version = (major, minor)
         runtime_version = sys.version_info[:2]
-        if compiled_version != runtime_version:
+        is_freethreaded = bool(
+            getattr(sys, "_is_gil_enabled", None) is not None
+            and ("t" in getattr(sys, "abiflags", "") or not sys._is_gil_enabled())
+        )
+        runtime_abi_flag = "t" if is_freethreaded else ""
+        if compiled_version != runtime_version or abi_flag != runtime_abi_flag:
+            compiled_label = f"{major}.{minor}{abi_flag}"
+            runtime_label = (
+                f"{runtime_version[0]}.{runtime_version[1]}{runtime_abi_flag}"
+            )
             sys.stderr.write(
                 "\u274c FATAL: Python Version Mismatch\n"
-                f"Compiled: {compiled_version},"
-                f" Runtime: {runtime_version}\n"
+                f"Compiled: {compiled_version} ({compiled_label}),"
+                f" Runtime: {runtime_version} ({runtime_label})\n"
             )
             sys.exit(1)
 

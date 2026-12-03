@@ -19,6 +19,15 @@ def workflow(name):
     )
 
 
+def _declared_cpython_versions() -> set[str]:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    return {
+        c.rsplit(" :: ", 1)[1]
+        for c in project["project"]["classifiers"]
+        if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c)
+    }
+
+
 @pytest.mark.parametrize(
     "output",
     [
@@ -45,12 +54,7 @@ def test_q9_benchmark_upload_collects_output(tmp_path, output):
 
 
 def test_q10_manylinux_covers_declared_cpython_on_every_target():
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    declared = {
-        c.rsplit(" :: ", 1)[1]
-        for c in project["project"]["classifiers"]
-        if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c)
-    }
+    declared = _declared_cpython_versions()
     job = workflow("publish.yml")["jobs"]["manylinux"]
     matrix = job["strategy"]["matrix"]
     versions = matrix.get("python-version", [])
@@ -82,3 +86,35 @@ def test_q10_manylinux_covers_declared_cpython_on_every_target():
         assert name.startswith("wheels-")
         assert name not in names
         names.add(name)
+
+
+def test_ci_and_native_wheel_jobs_cover_declared_cpython():
+    declared = _declared_cpython_versions()
+    assert "3.15" in declared
+
+    ci_wf = workflow("ci.yml")
+    ci_test_versions = set(
+        ci_wf["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    )
+    assert ci_test_versions == declared
+
+    ci_build_setup = next(
+        s
+        for s in ci_wf["jobs"]["build"]["steps"]
+        if s.get("uses", "").startswith("actions/setup-python@")
+    )
+    ci_build_versions = set(ci_build_setup["with"]["python-version"].split())
+    assert ci_build_versions == declared
+
+    pub_wf = workflow("publish.yml")
+    for job_name in ("windows", "macos"):
+        setup_step = next(
+            s
+            for s in pub_wf["jobs"][job_name]["steps"]
+            if s.get("uses", "").startswith("actions/setup-python@")
+        )
+        installed_versions = set(setup_step["with"]["python-version"].split())
+        assert installed_versions == declared, (
+            f"publish.yml job '{job_name}' setup-python versions {installed_versions} "
+            f"do not match declared classifiers {declared}"
+        )

@@ -54,7 +54,7 @@ jobs:
             fail-fast: false
             matrix:
                 os: [ubuntu-latest, windows-latest, macos-latest]
-                python-version: ["3.12", "3.13", "3.14"]
+                python-version: ["3.12", "3.13", "3.14", "3.15"]
         steps:
             - uses: actions/checkout@v4
             - name: Set up Python ${{ matrix.python-version }}
@@ -80,8 +80,6 @@ jobs:
                   uv venv
                   uv pip install maturin
             - name: Build and install Python package with dev dependencies
-              env:
-                  PYO3_USE_ABI3_FORWARD_COMPATIBILITY: 1
               run: |
                   uv run maturin develop --extras=dev
             - name: Rust format check
@@ -89,15 +87,10 @@ jobs:
             - name: Rust clippy
               env:
                   RUSTFLAGS: -D warnings
-                  PYO3_USE_ABI3_FORWARD_COMPATIBILITY: 1
               run: cargo clippy --all-targets --all-features
             - name: Run Rust tests
-              env:
-                  PYO3_USE_ABI3_FORWARD_COMPATIBILITY: 1
               run: cargo test --verbose
             - name: Run Python tests
-              env:
-                  PYO3_USE_ABI3_FORWARD_COMPATIBILITY: 1
               run: |
                   python -c "
                   import subprocess, sys
@@ -136,7 +129,11 @@ jobs:
             - name: Set up Python
               uses: actions/setup-python@v5
               with:
-                  python-version: "3.12"
+                  python-version: |
+                      3.12
+                      3.13
+                      3.14
+                      3.15
             - name: Set up Rust
               uses: dtolnay/rust-toolchain@stable
               with:
@@ -146,7 +143,7 @@ jobs:
                   python -m pip install --upgrade uv
                   uv pip install --system maturin
             - name: Build wheels
-              run: maturin build --release
+              run: maturin build --release --find-interpreter
             - name: Upload wheels
               uses: actions/upload-artifact@v4
               with:

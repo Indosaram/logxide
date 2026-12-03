@@ -21,7 +21,7 @@ pub use py_handlers::{
 };
 pub use py_logger::PyLogger;
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn logxide(_py: Python, m: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     let logging_module = PyModule::new(m.py(), "logging")?;
     logging_module.add_class::<PyLogger>()?;

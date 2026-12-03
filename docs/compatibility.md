@@ -34,7 +34,7 @@ LogXide's performance comes from moving the log pipeline into a Rust core. How m
 
 **LogXide fast path:** When a record hits no Python filter, no Python handler, and no caller-info field, LogXide extracts the record's fields under the GIL and then releases it for the Rust dispatch. On that path, Rust-native handlers format and write without holding the GIL.
 
-**When the GIL is still held:** A `%`-args call (for example `logger.info("hi %s", name)`) re-acquires the GIL inside `emit()` to run the `%` formatting, so args-bearing logs do not fully parallelize yet. Any Python handler or Python filter also runs under the GIL, as does caller-info collection when the format string needs it.
+**When the GIL is still held:** Common `%`-args patterns (`%s`, `%d`/`%i`/`%u`, `%x`/`%X`, `%%`, width/alignment/zero-padding, and `%(key)s`/`%(key)d` mappings) format in pure Rust without re-acquiring the GIL; only non-trivial specifiers (such as `%.2f`, `%r`, or container `%s` representations) fall back to Python `str.__mod__` under the GIL. Any Python handler or Python filter also runs under the GIL, as does caller-info collection when the format string needs it.
 
 Because of this scoping, do not expect linear producer scaling across threads on current CPython GIL builds: the fast path shares a handler mutex and the sink I/O is serialized, so adding producer threads does not multiply throughput. Free-threaded CPython builds need separate verification.
 

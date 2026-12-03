@@ -114,3 +114,58 @@ def test_trailing_percent_and_bare_percent():
     # Note: "%%" is two '%' chars; the parser treats each '%' not followed by '(' as literal.
     out = fmt.format(_record(msg="x"))
     assert out == "100%% done x", repr(out)
+
+
+def test_p1_3_percent_args_byte_identical_to_python():
+    import pytest
+
+    fmt = RustFormatter("[%(levelname)s] %(message)s")
+    matrix = [
+        ("user %s did %s, count=%d", ("alice", "login", 42)),
+        ("[%05d] [%-6s] [%5d] [%-05d]", (-42, "hi", -7, -42)),
+        ("unicode=[%6s] left=[%-6s]", ("한글", "한글")),
+        ("flags=%s/%s none=%s int_s=%s", (True, False, None, -99)),
+        ("hex=%x HEX=%X unsigned_alias=%u", (255, 4095, -12)),
+        ("100%% of %d items (%%s literal)", (50,)),
+        ("uid=%(uid)04d role=%(role)-6s %%", {"uid": 7, "role": "admin", "extra": 1}),
+        # Fallback specifiers (float precision, %r, container %s, dict as single %s)
+        ("pi=%.2f repr=%r", (3.14159, "hello")),
+        ("items=%s", ([1, 2, 3],)),
+    ]
+    for template, args in matrix:
+        rec = LogRecord("app", 20, "test.py", 1, template, args)
+        rec.levelname = "INFO"
+        expected_msg = template % args
+        assert rec.getMessage() == expected_msg
+        assert fmt.format(rec) == f"[INFO] {expected_msg}"
+
+    # Verify custom str subclass __str__ override is honored
+    class LoudStr(str):
+        def __str__(self):
+            return f"<{super().__str__()}>"
+
+    from logxide import MemoryHandler, logging
+
+    mem = MemoryHandler()
+    lg = logging.getLogger("test_p1_3_str_subclass")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    lg.addHandler(mem)
+    try:
+        lg.info("val=%s", LoudStr("x"))
+        assert mem.records[0].getMessage() == "val=<x>"
+    finally:
+        lg.removeHandler(mem)
+
+    # Verify error cases still raise exact Python exceptions (with clean scratch rollback)
+    for bad_tpl, bad_args, exc_cls in [
+        ("ok=%s bad=%d", ("fine", "not_int"), TypeError),
+        ("too few %s %s", ("only_one",), TypeError),
+        ("too many %s", ("one", "two"), TypeError),
+        ("missing %(nope)s", {"uid": 1}, KeyError),
+        ("incomplete %", (1,), ValueError),
+    ]:
+        bad_rec = LogRecord("app", 20, "test.py", 1, bad_tpl, bad_args)
+        bad_rec.levelname = "INFO"
+        with pytest.raises(exc_cls):
+            fmt.format(bad_rec)

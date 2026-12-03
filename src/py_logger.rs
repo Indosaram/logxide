@@ -66,13 +66,20 @@ fn coerce_msg_to_string(msg: &Bound<PyAny>) -> PyResult<String> {
 }
 
 pub fn py_to_json_value(obj: &Bound<PyAny>) -> Value {
+    if obj.is_exact_instance_of::<pyo3::types::PyString>() {
+        if let Ok(py_str) = obj.cast::<pyo3::types::PyString>() {
+            return Value::String(py_str.to_string());
+        }
+    }
     if obj.is_none() {
         Value::Null
     } else if let Ok(py_bool) = obj.cast::<pyo3::types::PyBool>() {
-        Value::Bool(py_bool.extract::<bool>().unwrap_or(false))
+        Value::Bool(py_bool.is_true())
     } else if let Ok(py_int) = obj.cast::<pyo3::types::PyInt>() {
         if let Ok(i) = py_int.extract::<i64>() {
             Value::Number(i.into())
+        } else if let Ok(u) = py_int.extract::<u64>() {
+            Value::Number(u.into())
         } else if let Ok(f) = py_int.extract::<f64>() {
             serde_json::Number::from_f64(f)
                 .map(Value::Number)
@@ -84,8 +91,12 @@ pub fn py_to_json_value(obj: &Bound<PyAny>) -> Value {
         serde_json::Number::from_f64(py_float.value())
             .map(Value::Number)
             .unwrap_or(Value::Null)
-    } else if let Ok(py_str) = obj.cast::<pyo3::types::PyString>() {
-        Value::String(py_str.to_string())
+    } else if obj.is_instance_of::<pyo3::types::PyString>() {
+        if let Ok(s) = obj.str() {
+            Value::String(s.to_string())
+        } else {
+            Value::Null
+        }
     } else if let Ok(list) = obj.cast::<pyo3::types::PyList>() {
         let arr: Vec<Value> = list.iter().map(|item| py_to_json_value(&item)).collect();
         Value::Array(arr)
@@ -100,6 +111,8 @@ pub fn py_to_json_value(obj: &Bound<PyAny>) -> Value {
             }
         }
         Value::Object(map)
+    } else if let Some(map) = extract_frozendict_serde_map(obj) {
+        Value::Object(map)
     } else if let Ok(s) = obj.str() {
         Value::String(s.to_string())
     } else {
@@ -107,7 +120,61 @@ pub fn py_to_json_value(obj: &Bound<PyAny>) -> Value {
     }
 }
 
-#[pyclass(skip_from_py_object)]
+#[inline]
+fn is_frozendict_instance(obj: &Bound<PyAny>) -> bool {
+    static FROZENDICT_TYPE: std::sync::OnceLock<Option<Py<pyo3::types::PyType>>> =
+        std::sync::OnceLock::new();
+    let py = obj.py();
+    let Some(ft) = FROZENDICT_TYPE.get_or_init(|| {
+        py.import("builtins")
+            .ok()
+            .and_then(|b| b.getattr("frozendict").ok())
+            .and_then(|t| t.cast_into::<pyo3::types::PyType>().ok())
+            .map(|t| t.unbind())
+    }) else {
+        return false;
+    };
+    obj.is_instance(ft.bind(py)).unwrap_or(false)
+}
+
+fn extract_frozendict_serde_map(obj: &Bound<PyAny>) -> Option<serde_json::Map<String, Value>> {
+    if !is_frozendict_instance(obj) {
+        return None;
+    }
+    let items = obj.call_method0("items").ok()?;
+    let iter = items.try_iter().ok()?;
+    let mut map = serde_json::Map::new();
+    for pair in iter.flatten() {
+        if let Ok(tuple) = pair.cast::<PyTuple>() {
+            if let (Ok(k), Ok(v)) = (tuple.get_item(0), tuple.get_item(1)) {
+                if let Ok(key) = k.str() {
+                    map.insert(key.to_string(), py_to_json_value(&v));
+                }
+            }
+        }
+    }
+    Some(map)
+}
+
+#[inline]
+pub fn is_py_mapping_dict(obj: &Bound<PyAny>) -> bool {
+    obj.cast::<PyDict>().is_ok() || is_frozendict_instance(obj)
+}
+
+pub fn extract_str_keyed_json_map(obj: &Bound<PyAny>) -> Option<HashMap<String, Value>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut map = HashMap::new();
+        for (k, v) in dict.iter() {
+            if let Ok(key_str) = k.str() {
+                map.insert(key_str.to_string(), py_to_json_value(&v));
+            }
+        }
+        return Some(map);
+    }
+    extract_frozendict_serde_map(obj).map(|m| m.into_iter().collect())
+}
+
+#[pyclass(frozen)]
 pub struct PyLogger {
     pub(crate) inner: Arc<Mutex<Logger>>,
     pub(crate) fast_logger: Arc<FastLogger>,
@@ -181,19 +248,10 @@ impl PyLogger {
         kwargs: Option<&Bound<PyDict>>,
     ) -> Option<HashMap<String, Value>> {
         kwargs.and_then(|dict| {
-            if let Ok(Some(extra_bound)) = dict.get_item("extra") {
-                if let Ok(extra_dict) = extra_bound.cast::<PyDict>() {
-                    let mut extra_map = HashMap::new();
-                    for (key, value) in extra_dict.iter() {
-                        if let Ok(key_str) = key.str() {
-                            let json_value = py_to_json_value(&value);
-                            extra_map.insert(key_str.to_string(), json_value);
-                        }
-                    }
-                    return Some(extra_map);
-                }
-            }
-            None
+            dict.get_item("extra")
+                .ok()
+                .flatten()
+                .and_then(|extra_bound| extract_str_keyed_json_map(&extra_bound))
         })
     }
 
@@ -457,13 +515,17 @@ impl PyLogger {
         // so that `msg % args` works correctly (dict, not tuple-of-dict).
         let json_val = if args_tuple.len() == 1 {
             let first = args_tuple.get_item(0).expect("Failed to get first arg");
-            if first.cast::<PyDict>().is_ok() {
+            if is_py_mapping_dict(&first) {
                 py_to_json_value(&first)
             } else {
-                py_to_json_value(args_tuple.as_any())
+                Value::Array(vec![py_to_json_value(&first)])
             }
         } else {
-            py_to_json_value(args_tuple.as_any())
+            let mut arr = Vec::with_capacity(args_tuple.len());
+            for item in args_tuple.iter() {
+                arr.push(py_to_json_value(&item));
+            }
+            Value::Array(arr)
         };
         Some(Arc::new(json_val))
     }
@@ -544,10 +606,10 @@ impl PyLogger {
     /// fall back to the fully-attached emit_record path (filters may mutate the record;
     /// Python-mode text-sink wrappers + py_dispatch handlers need a py_record).
     ///
-    /// Caveat: %-args formatting still calls record.get_message() -> Python __mod__ under
-    /// Python::attach (core.rs), so an args-bearing record re-acquires the GIL inside a Rust
-    /// formatter's emit and won't fully parallelize until P1-3. No-args / pre-formatted
-    /// records scale.
+    /// Common %-args specifiers (%s, %d/%i/%u, %x/%X, %%, width/alignment/zero-padding, and
+    /// %(key)s/%(key)d mappings) format in pure Rust inside `LogRecord::write_message_into`
+    /// without re-acquiring the GIL (P1-3). Only non-trivial specifiers (e.g. %.2f, %r,
+    /// container %s) or malformed format/type errors fall back to `Python::attach` + `__mod__`.
     fn dispatch(&self, py: Python, record: LogRecord, exc_info_py: Option<Py<PyAny>>) {
         let has_filters = !self.filters.lock().unwrap().is_empty();
         let (rust_arcs, dispatch_global, py_dispatch_empty, all_native) = self.dispatch_snapshot();
@@ -891,7 +953,7 @@ impl PyLogger {
         })
     }
 
-    fn setLevel(&mut self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
+    fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level = check_level(py, level)?;
         self.fast_logger.set_level(level);
         self.inner.lock().unwrap().set_level(level);

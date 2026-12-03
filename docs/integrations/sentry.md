@@ -119,12 +119,12 @@ Use Sentry's scope for additional context:
 import sentry_sdk
 
 # Add user context
-with sentry_sdk.configure_scope() as scope:
-    scope.user = {"id": "123", "username": "alice"}
+with sentry_sdk.isolation_scope() as scope:
+    scope.set_user({"id": "123", "username": "alice"})
     logger.error("User action failed")  # Includes user context
 
 # Add custom tags
-with sentry_sdk.configure_scope() as scope:
+with sentry_sdk.isolation_scope() as scope:
     scope.set_tag("module", "payment")
     scope.set_tag("action", "process_order")
     logger.error("Payment processing failed")
@@ -299,7 +299,7 @@ from logxide import logging  # Auto-detects Sentry config
 1. **Check Sentry Configuration**:
    ```python
    import sentry_sdk
-   print(sentry_sdk.Hub.current.client)  # Should not be None
+   print(sentry_sdk.is_initialized())  # Should be True
    ```
 
 2. **Verify Handler is Active**:
