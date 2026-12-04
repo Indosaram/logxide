@@ -12,7 +12,7 @@ Both LogXide and Picologging pursue the same goal — accelerate Python logging 
 | **GIL Strategy** | Releases GIL for Rust dispatch on the fast path; `%`-args & Python handlers/filters hold it | Holds GIL for entire pipeline |
 | **Thread Safety** | Rust `RwLock` + `Arc` | CPython `RLock` |
 | **Log Record** | Rust `Arc<LogRecord>` | Cython-optimized `LogRecord` |
-| **Python 3.13+** | ✅ (3.14 tested) | ❌ (incompatible) |
+| **Python 3.13+** | ✅ (3.13–3.15 tested) | ❌ (incompatible) |
 
 > ⚠️ **Picologging does not install or run on Python 3.13 or newer.** Its Cython bindings are fundamentally incompatible with recent CPython API changes.
 
@@ -52,6 +52,7 @@ LogXide moves formatting and I/O into a Rust core and releases the GIL for the R
 | stdlib API compatible | ⚠️ | ✅ |
 | Python 3.13+ Support | ✅ | ❌ |
 | Python 3.14+ Support | ✅ | ❌ |
+| Python 3.15 Support | ✅ | ❌ |
 | FileHandler | ✅ (Rust BufWriter) | ✅ (Cython) |
 | StreamHandler | ✅ (crossbeam channel) | ✅ (Cython) |
 | RotatingFileHandler | ✅ (Rust native) | ✅ (Cython) |

@@ -66,6 +66,7 @@ For the complete compatibility matrix, see [Compatibility](compatibility.md).
 ```python
 from logxide import logging
 
+
 def main():
     logging.basicConfig(
         level=logging.DEBUG,
@@ -97,6 +98,7 @@ def main():
 
     # Ensure all logs are processed before the program exits
     logging.flush()
+
 
 if __name__ == "__main__":
     main()

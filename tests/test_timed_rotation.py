@@ -1,12 +1,15 @@
 """Timed rotation through real logger dispatch with controlled rollover state."""
 
 import gzip
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
 
 from logxide import handlers, logxide
+
+NL = os.linesep.encode("ascii")
 
 
 @pytest.fixture
@@ -53,7 +56,7 @@ class TestTimedRotatingFileHandler:
         logger.info("hello timed handler")
         handler.flush()
         assert path.exists()
-        assert path.read_bytes() == b"hello timed handler\n"
+        assert path.read_bytes() == b"hello timed handler" + NL
 
     def test_rotation_on_second(self, timed, clock):
         path, handler, logger = timed(when="S", interval=1, backupCount=5)
@@ -65,8 +68,8 @@ class TestTimedRotatingFileHandler:
         assert path.exists()
         backups = list(path.parent.glob("test.log.*"))
         assert len(backups) == 1
-        assert backups[0].read_bytes() == b"batch 1\n"
-        assert path.read_bytes() == b"batch 2\n"
+        assert backups[0].read_bytes() == b"batch 1" + NL
+        assert path.read_bytes() == b"batch 2" + NL
 
     @pytest.mark.parametrize("compress", [False, True])
     def test_retention_limits_backup_count(self, timed, clock, compress):
@@ -89,8 +92,8 @@ class TestTimedRotatingFileHandler:
                     contents.append(stream.read())
         else:
             contents = [backup.read_bytes() for backup in backups]
-        assert contents == [b"message 2\n", b"message 3\n"]
-        assert path.read_bytes() == b"final\n"
+        assert contents == [b"message 2" + NL, b"message 3" + NL]
+        assert path.read_bytes() == b"final" + NL
 
     def test_compression_creates_gz_files(self, timed, clock):
         path, handler, logger = timed(
@@ -105,21 +108,21 @@ class TestTimedRotatingFileHandler:
         assert len(backups) == 1
         with gzip.open(backups[0], "rt") as stream:
             assert stream.read() == "before rotation\n"
-        assert path.read_bytes() == b"after rotation\n"
+        assert path.read_bytes() == b"after rotation" + NL
 
     def test_when_midnight(self, timed):
         path, handler, logger = timed(when="midnight")
         logger.info("midnight test")
         handler.flush()
         assert path.exists()
-        assert path.read_bytes() == b"midnight test\n"
+        assert path.read_bytes() == b"midnight test" + NL
 
     def test_when_hour(self, timed):
         path, handler, logger = timed(when="H", interval=1)
         logger.info("hourly test")
         handler.flush()
         assert path.exists()
-        assert path.read_bytes() == b"hourly test\n"
+        assert path.read_bytes() == b"hourly test" + NL
 
     def test_set_formatter(self, timed):
         from logxide import Formatter
@@ -128,4 +131,4 @@ class TestTimedRotatingFileHandler:
         handler.setFormatter(Formatter("{levelname}:{message}", style="{"))
         logger.info("formatted")
         handler.flush()
-        assert path.read_bytes() == b"INFO:formatted\n"
+        assert path.read_bytes() == b"INFO:formatted" + NL

@@ -412,7 +412,7 @@ impl PyHTTPHandler {
         capacity: usize,
         batch_size: usize,
         flush_interval: u64,
-        global_context: Option<&Bound<PyDict>>,
+        global_context: Option<&Bound<PyAny>>,
         transform_callback: Option<Py<PyAny>>,
         context_provider: Option<Py<PyAny>>,
         error_callback: Option<Py<PyAny>>,
@@ -420,17 +420,15 @@ impl PyHTTPHandler {
     ) -> PyResult<Self> {
         let h_map = headers.unwrap_or_default();
 
-        let global_ctx: HashMap<String, Value> = global_context
-            .map(|dict| {
-                let mut map = HashMap::new();
-                for (k, v) in dict.iter() {
-                    if let Ok(key) = k.extract::<String>() {
-                        map.insert(key, crate::py_logger::py_to_json_value(&v));
-                    }
-                }
-                map
-            })
-            .unwrap_or_default();
+        let global_ctx: HashMap<String, Value> = match global_context {
+            None => HashMap::new(),
+            Some(ctx) if ctx.is_none() => HashMap::new(),
+            Some(ctx) => crate::py_logger::extract_str_keyed_json_map(ctx).ok_or_else(|| {
+                pyo3::exceptions::PyTypeError::new_err(
+                    "global_context must be a dict or frozendict",
+                )
+            })?,
+        };
 
         let config = HTTPHandlerConfig {
             url,

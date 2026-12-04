@@ -257,10 +257,11 @@ impl LogRecord {
         match &self.args {
             None => Ok(self.msg.clone()),
             Some(value) => {
-                let py_args = json_value_to_py(py, value.as_ref())?;
-                let py_msg = self.msg.as_str().into_pyobject(py)?;
-                let formatted = py_msg.call_method1("__mod__", (py_args,))?;
-                Ok(formatted.str()?.to_string())
+                let mut out = String::with_capacity(self.msg.len() + 32);
+                if try_write_percent_args_rust(&self.msg, value.as_ref(), &mut out) {
+                    return Ok(out);
+                }
+                self.format_message_via_python(py, value.as_ref())
             }
         }
     }
@@ -384,12 +385,360 @@ impl LogRecord {
     }
 }
 
+#[inline]
+fn write_padded_str(s: &str, left_align: bool, width: usize, out: &mut String) {
+    if width == 0 {
+        out.push_str(s);
+        return;
+    }
+    let char_len = if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    };
+    if char_len >= width {
+        out.push_str(s);
+        return;
+    }
+    let pad = width - char_len;
+    if left_align {
+        out.push_str(s);
+        out.extend(std::iter::repeat_n(' ', pad));
+    } else {
+        out.extend(std::iter::repeat_n(' ', pad));
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_padded_int(
+    digits_with_sign: &str,
+    is_negative: bool,
+    left_align: bool,
+    zero_pad: bool,
+    width: usize,
+    out: &mut String,
+) {
+    if width == 0 || digits_with_sign.len() >= width {
+        out.push_str(digits_with_sign);
+        return;
+    }
+    let pad = width - digits_with_sign.len();
+    if left_align {
+        out.push_str(digits_with_sign);
+        out.extend(std::iter::repeat_n(' ', pad));
+    } else if zero_pad {
+        if is_negative {
+            out.push('-');
+            out.extend(std::iter::repeat_n('0', pad));
+            out.push_str(&digits_with_sign[1..]);
+        } else {
+            out.extend(std::iter::repeat_n('0', pad));
+            out.push_str(digits_with_sign);
+        }
+    } else {
+        out.extend(std::iter::repeat_n(' ', pad));
+        out.push_str(digits_with_sign);
+    }
+}
+
+#[inline]
+fn write_scalar_percent_value(
+    val: &Value,
+    conv: char,
+    left_align: bool,
+    zero_pad: bool,
+    width: usize,
+    out: &mut String,
+) -> bool {
+    use std::fmt::Write;
+    if width > 4096 {
+        return false;
+    }
+    match conv {
+        's' => match val {
+            Value::String(s) => {
+                write_padded_str(s, left_align, width, out);
+                true
+            }
+            Value::Number(n) => {
+                let mut buf = itoa::Buffer::new();
+                if let Some(i) = n.as_i64() {
+                    write_padded_str(buf.format(i), left_align, width, out);
+                    true
+                } else if let Some(u) = n.as_u64() {
+                    write_padded_str(buf.format(u), left_align, width, out);
+                    true
+                } else {
+                    false
+                }
+            }
+            Value::Bool(b) => {
+                write_padded_str(if *b { "True" } else { "False" }, left_align, width, out);
+                true
+            }
+            Value::Null => {
+                write_padded_str("None", left_align, width, out);
+                true
+            }
+            Value::Array(_) | Value::Object(_) => false,
+        },
+        'd' | 'i' | 'u' => match val {
+            Value::Number(n) => {
+                let mut buf = itoa::Buffer::new();
+                if let Some(i) = n.as_i64() {
+                    write_padded_int(buf.format(i), i < 0, left_align, zero_pad, width, out);
+                    true
+                } else if let Some(u) = n.as_u64() {
+                    write_padded_int(buf.format(u), false, left_align, zero_pad, width, out);
+                    true
+                } else {
+                    false
+                }
+            }
+            Value::Bool(b) => {
+                write_padded_int(
+                    if *b { "1" } else { "0" },
+                    false,
+                    left_align,
+                    zero_pad,
+                    width,
+                    out,
+                );
+                true
+            }
+            _ => false,
+        },
+        'x' if width == 0 => match val {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64().filter(|&v| v >= 0) {
+                    let _ = write!(out, "{i:x}");
+                    true
+                } else if let Some(u) = n.as_u64() {
+                    let _ = write!(out, "{u:x}");
+                    true
+                } else {
+                    false
+                }
+            }
+            Value::Bool(b) => {
+                out.push(if *b { '1' } else { '0' });
+                true
+            }
+            _ => false,
+        },
+        'X' if width == 0 => match val {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64().filter(|&v| v >= 0) {
+                    let _ = write!(out, "{i:X}");
+                    true
+                } else if let Some(u) = n.as_u64() {
+                    let _ = write!(out, "{u:X}");
+                    true
+                } else {
+                    false
+                }
+            }
+            Value::Bool(b) => {
+                out.push(if *b { '1' } else { '0' });
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Pure-Rust fast path for Python `%`-style message formatting (P1-3).
+/// Handles positional (`%s`, `%d`, `%i`, `%u`, `%x`, `%X`, `%%`, `-`/`0` flags, width)
+/// and mapping (`%(key)s`, `%(key)d`, ...) formatting without acquiring the Python GIL.
+/// Returns `false` (rolling `out` back to its initial length) on any unsupported specifier,
+/// float/container formatting, or arity/key/type mismatch so Python `str.__mod__` handles
+/// edge cases and raises exact Python exceptions.
+pub fn try_write_percent_args_rust(msg: &str, args: &Value, out: &mut String) -> bool {
+    let start_len = out.len();
+    let ok = match args {
+        Value::Object(map) => try_write_percent_mapping(msg, map, out),
+        Value::Array(items) => try_write_percent_positional(msg, items.as_slice(), out),
+        scalar => try_write_percent_positional(msg, std::slice::from_ref(scalar), out),
+    };
+    if !ok {
+        out.truncate(start_len);
+    }
+    ok
+}
+
+fn parse_flags_and_width(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Option<(bool, bool, usize, char)> {
+    let mut left_align = false;
+    let mut zero_pad = false;
+    while let Some(&(_, ch)) = chars.peek() {
+        if ch == '-' {
+            left_align = true;
+            chars.next();
+        } else if ch == '0' {
+            zero_pad = true;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let mut width: usize = 0;
+    while let Some(&(_, ch)) = chars.peek() {
+        if ch.is_ascii_digit() {
+            width = width
+                .checked_mul(10)?
+                .checked_add((ch as u8 - b'0') as usize)?;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let (_, conv) = chars.next()?;
+    Some((left_align, zero_pad, width, conv))
+}
+
+fn try_write_percent_positional(msg: &str, items: &[Value], out: &mut String) -> bool {
+    let mut arg_idx = 0usize;
+    let mut chars = msg.char_indices().peekable();
+    let mut lit_start = 0usize;
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        if idx > lit_start {
+            out.push_str(&msg[lit_start..idx]);
+        }
+        match chars.peek().copied() {
+            Some((_, '%')) => {
+                chars.next();
+                out.push('%');
+            }
+            Some((_, '(')) | None => return false,
+            Some(_) => {
+                let Some((left_align, zero_pad, width, conv)) = parse_flags_and_width(&mut chars)
+                else {
+                    return false;
+                };
+                let Some(val) = items.get(arg_idx) else {
+                    return false;
+                };
+                arg_idx += 1;
+                if !write_scalar_percent_value(val, conv, left_align, zero_pad, width, out) {
+                    return false;
+                }
+            }
+        }
+        lit_start = chars.peek().map_or(msg.len(), |&(next_idx, _)| next_idx);
+    }
+
+    if arg_idx != items.len() {
+        return false;
+    }
+    if lit_start < msg.len() {
+        out.push_str(&msg[lit_start..]);
+    }
+    true
+}
+
+fn try_write_percent_mapping(
+    msg: &str,
+    map: &serde_json::Map<String, Value>,
+    out: &mut String,
+) -> bool {
+    let mut chars = msg.char_indices().peekable();
+    let mut lit_start = 0usize;
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        if idx > lit_start {
+            out.push_str(&msg[lit_start..idx]);
+        }
+        match chars.peek().copied() {
+            Some((_, '%')) => {
+                chars.next();
+                out.push('%');
+            }
+            Some((open_idx, '(')) => {
+                chars.next();
+                let key_start = open_idx + 1;
+                let mut key_end = None;
+                for (c_idx, c_ch) in chars.by_ref() {
+                    if c_ch == ')' {
+                        key_end = Some(c_idx);
+                        break;
+                    }
+                }
+                let Some(end_idx) = key_end else {
+                    return false;
+                };
+                let key = &msg[key_start..end_idx];
+                let Some((left_align, zero_pad, width, conv)) = parse_flags_and_width(&mut chars)
+                else {
+                    return false;
+                };
+                let Some(val) = map.get(key) else {
+                    return false;
+                };
+                if !write_scalar_percent_value(val, conv, left_align, zero_pad, width, out) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        lit_start = chars.peek().map_or(msg.len(), |&(next_idx, _)| next_idx);
+    }
+
+    if lit_start < msg.len() {
+        out.push_str(&msg[lit_start..]);
+    }
+    true
+}
+
 impl LogRecord {
+    fn format_message_via_python(&self, py: Python, value: &Value) -> PyResult<String> {
+        let py_args = json_value_to_py(py, value)?;
+        let py_msg = self.msg.as_str().into_pyobject(py)?;
+        let formatted = py_msg.call_method1("__mod__", (py_args,))?;
+        Ok(formatted.str()?.to_string())
+    }
+
+    /// Format `self.msg` (with optional `%`-args) directly into `out` without an intermediate
+    /// `String` allocation on the native fast path, and without acquiring the GIL when
+    /// `try_write_percent_args_rust` handles the pattern.
+    #[inline]
+    pub fn write_message_into(&self, out: &mut String) -> PyResult<()> {
+        match &self.args {
+            None => {
+                out.push_str(&self.msg);
+                Ok(())
+            }
+            Some(value) => {
+                if try_write_percent_args_rust(&self.msg, value.as_ref(), out) {
+                    return Ok(());
+                }
+                let formatted = Python::attach(|py| self.format_message_via_python(py, value))?;
+                out.push_str(&formatted);
+                Ok(())
+            }
+        }
+    }
+
     pub fn get_message(&self) -> PyResult<String> {
         match &self.args {
-            // Preserve the GIL-free path for literal/preformatted messages.
+            // Preserve the GIL-free path for literal/preformatted messages and common %-args.
             None => Ok(self.msg.clone()),
-            Some(_) => Python::attach(|py| self.getMessage(py)),
+            Some(value) => {
+                let mut out = String::with_capacity(self.msg.len() + 32);
+                if try_write_percent_args_rust(&self.msg, value.as_ref(), &mut out) {
+                    return Ok(out);
+                }
+                Python::attach(|py| self.format_message_via_python(py, value))
+            }
         }
     }
 }
@@ -605,4 +954,65 @@ pub fn get_logger(name: &str) -> Arc<Mutex<Logger>> {
 
 pub fn get_root_logger() -> Arc<Mutex<Logger>> {
     LOGGER_MANAGER.get_root_logger()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_pure_rust_percent_positional() {
+        let mut out = String::new();
+        assert!(try_write_percent_args_rust(
+            "user %s did %s, count=%d",
+            &json!(["alice", "login", 42]),
+            &mut out
+        ));
+        assert_eq!(out, "user alice did login, count=42");
+
+        out.clear();
+        assert!(try_write_percent_args_rust(
+            "[%05d] [%-6s] [%5d] %s %d %%",
+            &json!([-42, "hi", -7, true, false]),
+            &mut out
+        ));
+        assert_eq!(out, "[-0042] [hi    ] [   -7] True 0 %");
+
+        out.clear();
+        assert!(try_write_percent_args_rust(
+            "hex=%x HEX=%X null=%s",
+            &json!([255, 255, null]),
+            &mut out
+        ));
+        assert_eq!(out, "hex=ff HEX=FF null=None");
+    }
+
+    #[test]
+    fn test_pure_rust_percent_mapping_and_rollback() {
+        let mut out = String::from("PREFIX:");
+        assert!(try_write_percent_args_rust(
+            "uid=%(uid)04d role=%(role)-6s",
+            &json!({"uid": 7, "role": "admin", "unused": 1}),
+            &mut out
+        ));
+        assert_eq!(out, "PREFIX:uid=0007 role=admin ");
+
+        // Rollback on type error ('%d' with string) so prefix is untouched
+        let mut err_buf = String::from("KEEP:");
+        assert!(!try_write_percent_args_rust(
+            "ok=%s bad=%d",
+            &json!(["fine", "not_an_int"]),
+            &mut err_buf
+        ));
+        assert_eq!(err_buf, "KEEP:");
+
+        // Rollback on arity mismatch
+        assert!(!try_write_percent_args_rust(
+            "only one %s",
+            &json!(["a", "b"]),
+            &mut err_buf
+        ));
+        assert_eq!(err_buf, "KEEP:");
+    }
 }

@@ -108,6 +108,6 @@ The repo's pytest configuration sets `--timeout=60`, which requires **pytest-tim
 
 ## Compatibility
 
-- **Python**: 3.12+ (3.14 supported)
+- **Python**: 3.12+ (3.12–3.15 supported)
 - **Platforms**: macOS, Linux, Windows
 - **Dependencies**: None (Rust compiled into native extension)

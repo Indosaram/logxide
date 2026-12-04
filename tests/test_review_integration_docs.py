@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def recipe(document, heading):
-    text = (ROOT / "docs/integrations" / document).read_text()
+    text = (ROOT / "docs/integrations" / document).read_text(encoding="utf-8")
     section = re.search(rf"^#+ {re.escape(heading)}$", text, re.MULTILINE)
     assert section is not None, (document, heading)
     block = re.search(r"```python\n(.*?)```", text[section.end() :], re.DOTALL)
@@ -26,11 +26,31 @@ import socket
 import sentry_sdk
 from sentry_sdk.transport import Transport
 
+_real_connect = socket.socket.connect
+_real_socketpair = socket.socketpair
+_in_socketpair = 0
+
+def _wrapped_socketpair(*args, **kwargs):
+    global _in_socketpair
+    _in_socketpair += 1
+    try:
+        return _real_socketpair(*args, **kwargs)
+    finally:
+        _in_socketpair -= 1
+
 network_attempts = []
+def reject_connect(self, *args, **kwargs):
+    if _in_socketpair:
+        return _real_connect(self, *args, **kwargs)
+    network_attempts.append((args, kwargs))
+    raise AssertionError("documentation tests must not open network connections")
+
 def reject_network(*args, **kwargs):
     network_attempts.append((args, kwargs))
     raise AssertionError("documentation tests must not open network connections")
-socket.socket.connect = reject_network
+
+socket.socketpair = _wrapped_socketpair
+socket.socket.connect = reject_connect
 socket.socket.connect_ex = reject_network
 socket.create_connection = reject_network
 

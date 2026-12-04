@@ -134,7 +134,7 @@ pub fn get_logger(
 
     let mut alive = PY_LOGGER_KEEP_ALIVE.lock().unwrap();
     if let Some(p) = alive.get(logger_name) {
-        return Ok(p.bind(py).borrow().clone());
+        return Ok(p.bind(py).get().clone());
     }
 
     let inner = if name.is_some() {
@@ -155,7 +155,7 @@ pub fn get_logger(
     let p = Py::new(py, pylogger)?;
     alive.insert(logger_name.to_string(), p.clone_ref(py));
 
-    Ok(p.bind(py).borrow().clone())
+    Ok(p.bind(py).get().clone())
 }
 
 #[pyfunction]

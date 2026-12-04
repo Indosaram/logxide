@@ -3,14 +3,16 @@ Tests for Sentry integration with LogXide.
 
 This file contains both unit tests (with mocks) and integration tests (with real sentry-sdk).
 The unit tests provide fast feedback during development, while integration tests ensure
-everything works correctly with the actual Sentry SDK.
+everything works correctly with the actual Sentry SDK (1.x, 2.x, and 3.x).
 
 Run unit tests only: pytest tests/test_sentry_integration.py -v -m "not integration"
 Run all tests: pytest tests/test_sentry_integration.py -v
 """
 
+import contextlib
 import sys
 import time
+import types
 from unittest.mock import Mock, patch
 
 import pytest
@@ -25,26 +27,67 @@ except ImportError:
 pytestmark = pytest.mark.skipif(not HAS_SENTRY, reason="sentry-sdk not installed")
 
 
+def _get_active_sentry_client():
+    """Return the active Sentry client across sentry-sdk 1.x, 2.x, and 3.x."""
+    get_client = getattr(sentry_sdk, "get_client", None)
+    if callable(get_client):
+        client = get_client()
+        is_active = getattr(client, "is_active", None)
+        if callable(is_active):
+            return client if is_active() else None
+        return client
+
+    hub_cls = getattr(sentry_sdk, "Hub", None)
+    if hub_cls is not None:
+        return getattr(hub_cls.current, "client", None)
+    return None
+
+
+def _restore_sentry_client(original_client):
+    """Close any test-created client and restore original state across SDK 1.x/2.x/3.x."""
+    test_client = _get_active_sentry_client()
+    if test_client is not None and test_client is not original_client:
+        test_client.close()
+
+    scope_cls = getattr(sentry_sdk, "Scope", None)
+    if scope_cls is not None and hasattr(scope_cls, "get_global_scope"):
+        for getter in (
+            "get_global_scope",
+            "get_isolation_scope",
+            "get_current_scope",
+        ):
+            scope_fn = getattr(scope_cls, getter, None)
+            if callable(scope_fn):
+                scope_fn().set_client(original_client)
+        return
+
+    hub_cls = getattr(sentry_sdk, "Hub", None)
+    if hub_cls is not None:
+        hub_cls.current.bind_client(original_client)
+
+
+@contextlib.contextmanager
+def _unconfigured_sentry_context():
+    """Temporarily clear active Sentry client across SDK 1.x, 2.x, and 3.x."""
+    original_client = _get_active_sentry_client()
+    if original_client is not None:
+        original_client.close()
+    _restore_sentry_client(None)
+    try:
+        yield
+    finally:
+        _restore_sentry_client(None)
+
+
 class TestSentryHandlerUnit:
     """Unit tests for SentryHandler functionality using mocks."""
 
     @pytest.fixture(autouse=True)
     def setup_teardown(self):
         """Setup and teardown for each test."""
-        # Store original sentry state
-        original_client = sentry_sdk.Hub.current.client
+        original_client = _get_active_sentry_client()
         yield
-        # Close any client created during the test to avoid leaking background threads
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-
-        # Restore original sentry state
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            # Clear any test client
-            sentry_sdk.Hub.current.bind_client(None)
+        _restore_sentry_client(original_client)
 
     @pytest.fixture
     def mock_record(self):
@@ -71,14 +114,11 @@ class TestSentryHandlerUnit:
 
     def test_import_without_sentry_sdk(self):
         """Test that SentryHandler handles missing sentry-sdk gracefully."""
-        # This test needs to simulate missing sentry_sdk
         with patch.dict(sys.modules):
-            # Remove sentry_sdk from modules
             if "sentry_sdk" in sys.modules:
                 del sys.modules["sentry_sdk"]
             sys.modules["sentry_sdk"] = None
 
-            # Reload the module to test import failure handling
             import importlib
 
             from logxide import sentry_integration
@@ -87,6 +127,62 @@ class TestSentryHandlerUnit:
 
             handler = sentry_integration.SentryHandler()
             assert not handler.is_available
+
+    def test_sentry_v3_api_contract_without_hub_or_configure_scope(self, mock_record):
+        """Verify SentryHandler works with Sentry SDK 3.x surface (no Hub/configure_scope/scope.level)."""
+        captured = []
+
+        class SlottedV3Scope:
+            __slots__ = ("tags", "extras", "_level")
+
+            def __init__(self):
+                self.tags = {}
+                self.extras = {}
+                self._level = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def set_tag(self, key, value):
+                self.tags[key] = value
+
+            def set_extra(self, key, value):
+                self.extras[key] = value
+
+            def set_level(self, value):
+                self._level = value
+
+        active_scope = SlottedV3Scope()
+        fake_sentry = types.ModuleType("sentry_sdk")
+        fake_sentry.is_initialized = lambda: True  # type: ignore[attr-defined]
+        fake_sentry.new_scope = lambda: active_scope  # type: ignore[attr-defined]
+        fake_sentry.capture_message = (  # type: ignore[attr-defined]
+            lambda msg, level=None: captured.append(("msg", msg, level))
+        )
+        fake_sentry.capture_exception = (  # type: ignore[attr-defined]
+            lambda exc: captured.append(("exc", exc))
+        )
+        fake_sentry.add_breadcrumb = lambda **kw: captured.append(("crumb", kw))  # type: ignore[attr-defined]
+
+        assert not hasattr(fake_sentry, "Hub")
+        assert not hasattr(fake_sentry, "configure_scope")
+
+        with patch.dict(sys.modules, {"sentry_sdk": fake_sentry}):
+            from logxide.sentry_integration import SentryHandler, auto_configure_sentry
+
+            handler = auto_configure_sentry()
+            assert isinstance(handler, SentryHandler)
+            assert handler.is_available
+
+            handler.emit(mock_record)
+            assert captured == [("msg", "Test error message", "error")]
+            assert active_scope.tags["logger"] == "test.logger"
+            assert active_scope.tags["logxide"] is True
+            assert active_scope.extras["lineno"] == 42
+            assert active_scope._level == "error"
 
     def test_level_mapping(self):
         """Test Python logging level to Sentry level mapping."""
@@ -106,29 +202,24 @@ class TestSentryHandlerUnit:
 
         handler = SentryHandler()
 
-        # Test with getMessage method
         record1 = Mock()
         record1.getMessage.return_value = "getMessage result"
         assert handler._get_message(record1) == "getMessage result"
 
-        # Test with msg attribute
         record2 = Mock()
         record2.msg = "msg attribute"
-        del record2.getMessage  # Remove getAttribute to test fallback
+        del record2.getMessage
         assert handler._get_message(record2) == "msg attribute"
 
-        # Test with message attribute
         record3 = Mock()
         record3.message = "message attribute"
         del record3.getMessage
         del record3.msg
         assert handler._get_message(record3) == "message attribute"
 
-        # Test with dict-like record
         record4 = {"msg": "dict message"}
         assert handler._get_message(record4) == "dict message"
 
-        # Test with string record
         record5 = "string record"
         assert handler._get_message(record5) == "string record"
 
@@ -139,20 +230,17 @@ class TestSentryHandlerUnit:
         handler = SentryHandler()
         extra = handler._extract_extra_context(mock_record)
 
-        # Should include standard attributes
         assert "pathname" in extra
         assert "lineno" in extra
         assert "funcName" in extra
         assert "thread" in extra
         assert "process" in extra
 
-        # Should not include internal attributes
         assert "levelno" not in extra
         assert "levelname" not in extra
 
     def test_error_handling(self):
         """Test error handling during Sentry emission."""
-        # Configure Sentry
         sentry_sdk.init(
             dsn="https://1234567890abcdef@o123456.ingest.sentry.io/1234567",
             before_send=lambda event, hint: None,
@@ -162,17 +250,13 @@ class TestSentryHandlerUnit:
 
         handler = SentryHandler()
 
-        # Create a record that will cause an error
         record = Mock()
         record.levelno = 40
         record.levelname = "ERROR"
-        # This will cause an error when trying to format
         record.getMessage.side_effect = Exception("Format error")
 
-        # Should handle the error gracefully
         with patch("sys.stderr") as mock_stderr:
             handler.emit(record)
-            # Should write error to stderr
             mock_stderr.write.assert_called()
 
     def test_callable_interface(self, mock_record):
@@ -180,11 +264,7 @@ class TestSentryHandlerUnit:
         from logxide.sentry_integration import SentryHandler
 
         handler = SentryHandler()
-
-        # Should be able to call handler directly
         handler(mock_record)
-
-        # Should work the same as calling handle/emit
         assert callable(handler)
 
 
@@ -194,31 +274,17 @@ class TestAutoConfigurationUnit:
     @pytest.fixture(autouse=True)
     def setup_teardown(self):
         """Setup and teardown for each test."""
-        # Store original sentry state
-        original_client = sentry_sdk.Hub.current.client
+        original_client = _get_active_sentry_client()
         yield
-        # Close any client created during the test
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-
-        # Restore original sentry state
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            # Clear any test client
-            sentry_sdk.Hub.current.bind_client(None)
+        _restore_sentry_client(original_client)
 
     def test_auto_configure_without_sentry_sdk(self):
         """Test auto-configuration when sentry-sdk is not installed."""
-        # This test simulates missing sentry_sdk
         with patch.dict(sys.modules):
-            # Remove sentry_sdk from modules
             if "sentry_sdk" in sys.modules:
                 del sys.modules["sentry_sdk"]
             sys.modules["sentry_sdk"] = None
 
-            # Reload the module to pick up the patched import
             import importlib
 
             from logxide import sentry_integration
@@ -230,14 +296,11 @@ class TestAutoConfigurationUnit:
 
     def test_auto_configure_with_warning_when_requested_but_unavailable(self):
         """Test warning when Sentry is explicitly requested but not available."""
-        # This test simulates missing sentry_sdk
         with patch.dict(sys.modules), patch("warnings.warn") as mock_warn:
-            # Remove sentry_sdk from modules
             if "sentry_sdk" in sys.modules:
                 del sys.modules["sentry_sdk"]
             sys.modules["sentry_sdk"] = None
 
-            # Reload the module to pick up the patched import
             import importlib
 
             from logxide import sentry_integration
@@ -255,24 +318,12 @@ class TestLogXideIntegrationUnit:
     @pytest.fixture(autouse=True)
     def setup_teardown(self):
         """Setup and teardown for each test."""
-        # Store original sentry state
-        original_client = sentry_sdk.Hub.current.client
+        original_client = _get_active_sentry_client()
         yield
-        # Close any client created during the test
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-
-        # Restore original sentry state
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            # Clear any test client
-            sentry_sdk.Hub.current.bind_client(None)
+        _restore_sentry_client(original_client)
 
     def test_install_with_sentry_auto_detection(self):
         """Test that install() auto-detects and configures Sentry."""
-        # Configure Sentry
         sentry_sdk.init(
             dsn="https://1234567890abcdef@o123456.ingest.sentry.io/1234567",
             before_send=lambda event, hint: None,
@@ -286,7 +337,6 @@ class TestLogXideIntegrationUnit:
 
             from logxide.module_system import _auto_configure_sentry
 
-            # Should call auto-configuration
             _auto_configure_sentry()
             mock_auto_config.assert_called_once_with(None)
 
@@ -300,11 +350,9 @@ class TestLogXideIntegrationUnit:
 
             from logxide.module_system import _auto_configure_sentry
 
-            # Test explicit enable
             _auto_configure_sentry(True)
             mock_auto_config.assert_called_with(True)
 
-            # Test explicit disable
             _auto_configure_sentry(False)
             mock_auto_config.assert_called_with(False)
 
@@ -315,15 +363,12 @@ class TestLogXideIntegrationUnit:
         from logxide.module_system import _auto_configure_sentry
         from logxide.sentry_integration import SentryHandler
 
-        # Clear std logging handlers for clean test
         std_logging.root.handlers = [
             h for h in std_logging.root.handlers if not isinstance(h, SentryHandler)
         ]
 
-        # Force configure since we don't init sentry_sdk in this isolated test
         _auto_configure_sentry(enable=True)
 
-        # Verify it was added to std logger (LogXide logger is in Rust and hard to mock reliably here)
         assert any(isinstance(h, SentryHandler) for h in std_logging.root.handlers)
 
 
@@ -337,9 +382,8 @@ class TestSentryIntegration:
         events = []
 
         def before_send(event, hint):
-            """Capture events instead of sending them."""
             events.append(event)
-            return None  # Don't actually send
+            return None
 
         return events, before_send
 
@@ -349,33 +393,25 @@ class TestSentryIntegration:
         events, before_send = captured_events
 
         sentry_sdk.init(
-            dsn="https://test@example.com/1",  # Valid format but fake
+            dsn="https://test@example.com/1",
             debug=True,
-            # Disable default integrations to avoid noise
             default_integrations=False,
-            # Capture events
             before_send=before_send,
-            # Ensure synchronous processing for tests
             traces_sample_rate=1.0,
         )
         yield events
-        # Cleanup
-        client = sentry_sdk.Hub.current.client
-        if client:
-            client.close()
+        _restore_sentry_client(None)
 
     def test_basic_error_capture(self, sentry_init):
         """Test that basic errors are captured correctly."""
         from logxide.sentry_integration import SentryHandler
 
-        # Create handler
         handler = SentryHandler()
         assert handler.is_available
 
-        # Create a mock record
         class LogRecord:
             def __init__(self):
-                self.levelno = 40  # ERROR
+                self.levelno = 40
                 self.levelname = "ERROR"
                 self.name = "test.logger"
                 self.msg = "Test error message"
@@ -398,34 +434,52 @@ class TestSentryIntegration:
                 return self.msg % self.args if self.args else self.msg
 
         record = LogRecord()
-
-        # Emit the record
         handler.emit(record)
 
-        # Force flush
         handler.flush()
         sentry_sdk.flush(timeout=2.0)
 
-        # Verify event was captured
         assert len(sentry_init) == 1
         event = sentry_init[0]
 
-        # Verify event structure
         assert event["level"] == "error"
         assert event["message"] == "Test error message"
-        # Logger might be in different places in Sentry event
         assert "logger" in event.get("tags", {}) or event.get("logger") == "test.logger"
 
-        # Verify tags
         assert "logger" in event["tags"]
         assert event["tags"]["logger"] == "test.logger"
         assert event["tags"]["logxide"] is True
 
-        # Verify extra context
         assert "extra" in event
         assert event["extra"]["filename"] == "test.py"
         assert event["extra"]["lineno"] == 42
         assert event["extra"]["funcName"] == "test_function"
+
+    def test_scope_isolation_does_not_leak_between_events(self, sentry_init):
+        """Verify per-record tags and extras do not pollute subsequent Sentry events."""
+        from logxide.sentry_integration import SentryHandler
+
+        handler = SentryHandler()
+
+        class LogRecord:
+            levelno = 40
+            levelname = "ERROR"
+            name = "isolated.logger"
+            msg = "First error"
+            lineno = 99
+
+            def getMessage(self):
+                return self.msg
+
+        handler.emit(LogRecord())
+        sentry_sdk.capture_message("Independent follow-up event", level="info")
+        sentry_sdk.flush(timeout=2.0)
+
+        assert len(sentry_init) == 2
+        assert sentry_init[0]["tags"]["logger"] == "isolated.logger"
+        assert sentry_init[1]["message"] == "Independent follow-up event"
+        assert sentry_init[1]["level"] == "info"
+        assert sentry_init[1].get("tags", {}).get("logger") != "isolated.logger"
 
     def test_exception_capture(self, sentry_init):
         """Test that exceptions are captured with stack traces."""
@@ -433,15 +487,11 @@ class TestSentryIntegration:
 
         handler = SentryHandler()
 
-        # Create exception info
         try:
             raise ZeroDivisionError("test division by zero")
         except ZeroDivisionError:
-            import sys
-
             exc_info = sys.exc_info()
 
-        # Create record with exception
         class LogRecord:
             def __init__(self):
                 self.levelno = 40
@@ -461,33 +511,26 @@ class TestSentryIntegration:
         record = LogRecord()
         handler.emit(record)
 
-        # Force flush
         handler.flush()
         sentry_sdk.flush(timeout=2.0)
 
-        # Verify exception was captured
         assert len(sentry_init) == 1
         event = sentry_init[0]
 
-        # Verify exception details - may be structured differently
-        # Some versions of Sentry put exception info in different places
         if "exception" in event and event["exception"].get("values"):
             exc_data = event["exception"]["values"][0]
             assert exc_data["type"] == "ZeroDivisionError"
             assert "division by zero" in str(exc_data["value"])
         else:
-            # Check if it's in the message or elsewhere
             assert "Division by zero error" in event.get("message", "")
-            # Exception info might be in extra context
             assert event["level"] == "error"
 
     def test_warning_level_filtering(self, sentry_init):
         """Test that only WARNING and above are sent to Sentry."""
         from logxide.sentry_integration import SentryHandler
 
-        handler = SentryHandler()  # Default level is WARNING
+        handler = SentryHandler()
 
-        # Create records at different levels
         class LogRecord:
             def __init__(self, level, levelname, msg):
                 self.levelno = level
@@ -500,35 +543,24 @@ class TestSentryIntegration:
             def getMessage(self):
                 return self.msg
 
-        # Test different levels
-        debug_record = LogRecord(10, "DEBUG", "Debug message")
-        info_record = LogRecord(20, "INFO", "Info message")
-        warning_record = LogRecord(30, "WARNING", "Warning message")
-        error_record = LogRecord(40, "ERROR", "Error message")
-        critical_record = LogRecord(50, "CRITICAL", "Critical message")
-
-        # Emit all records
         for record in [
-            debug_record,
-            info_record,
-            warning_record,
-            error_record,
-            critical_record,
+            LogRecord(10, "DEBUG", "Debug message"),
+            LogRecord(20, "INFO", "Info message"),
+            LogRecord(30, "WARNING", "Warning message"),
+            LogRecord(40, "ERROR", "Error message"),
+            LogRecord(50, "CRITICAL", "Critical message"),
         ]:
             handler.emit(record)
 
-        # Force flush
         handler.flush()
         sentry_sdk.flush(timeout=2.0)
 
-        # Only WARNING, ERROR, and CRITICAL should be captured
         assert len(sentry_init) == 3
 
-        # Verify levels
         levels = [event["level"] for event in sentry_init]
         assert "warning" in levels
         assert "error" in levels
-        assert "fatal" in levels  # CRITICAL maps to 'fatal'
+        assert "fatal" in levels
 
     def test_breadcrumbs(self, sentry_init):
         """Test that breadcrumbs are added correctly."""
@@ -548,36 +580,22 @@ class TestSentryIntegration:
             def getMessage(self):
                 return self.msg
 
-        # Add some breadcrumbs
-        info_record = LogRecord(20, "INFO", "Info breadcrumb")
-        warning_record = LogRecord(30, "WARNING", "Warning breadcrumb")
+        handler.emit(LogRecord(20, "INFO", "Info breadcrumb"))
+        handler.emit(LogRecord(30, "WARNING", "Warning breadcrumb"))
+        handler.emit(LogRecord(40, "ERROR", "Error with breadcrumbs"))
 
-        # Handler won't send INFO to Sentry, but should add as breadcrumb
-        handler.emit(info_record)
-        handler.emit(warning_record)
-
-        # Now trigger an error
-        error_record = LogRecord(40, "ERROR", "Error with breadcrumbs")
-        handler.emit(error_record)
-
-        # Force flush
         handler.flush()
         sentry_sdk.flush(timeout=2.0)
 
-        # Should have 2 events (WARNING and ERROR)
         assert len(sentry_init) == 2
-
-        # The error event should have breadcrumbs
         error_event = sentry_init[-1]
         assert error_event["message"] == "Error with breadcrumbs"
-        # Note: Breadcrumbs might be in the envelope, not the event itself
 
     def test_custom_level_threshold(self, sentry_init):
         """Test custom level threshold."""
         from logxide.sentry_integration import SentryHandler
 
-        # Create handler with ERROR threshold
-        handler = SentryHandler(level=40)  # ERROR and above only
+        handler = SentryHandler(level=40)
 
         class LogRecord:
             def __init__(self, level, levelname, msg):
@@ -591,53 +609,36 @@ class TestSentryIntegration:
             def getMessage(self):
                 return self.msg
 
-        # Emit WARNING and ERROR
-        warning_record = LogRecord(30, "WARNING", "Warning message")
-        error_record = LogRecord(40, "ERROR", "Error message")
+        handler.emit(LogRecord(30, "WARNING", "Warning message"))
+        handler.emit(LogRecord(40, "ERROR", "Error message"))
 
-        handler.emit(warning_record)
-        handler.emit(error_record)
-
-        # Force flush
         handler.flush()
         sentry_sdk.flush(timeout=2.0)
 
-        # Only ERROR should be captured
         assert len(sentry_init) == 1
         assert sentry_init[0]["level"] == "error"
 
     def test_no_sentry_configured(self):
         """Test behavior when Sentry is not configured."""
-        # Clear any existing Sentry configuration
-        hub = sentry_sdk.Hub.current
-        if hub.client:
-            hub.client.close()
-        # Use push_scope to create a new hub with no client
-        with sentry_sdk.push_scope() as scope:
-            # Clear all client references
-            sentry_sdk.Hub.current.bind_client(None)
+        from logxide.sentry_integration import SentryHandler
 
-            from logxide.sentry_integration import SentryHandler
-
+        with _unconfigured_sentry_context():
             handler = SentryHandler()
             assert not handler.is_available
 
-        # Should handle emit gracefully
-        class LogRecord:
-            levelno = 40
-            levelname = "ERROR"
-            name = "test"
-            msg = "Test"
+            class LogRecord:
+                levelno = 40
+                levelname = "ERROR"
+                name = "test"
+                msg = "Test"
 
-            def getMessage(self):
-                return self.msg
+                def getMessage(self):
+                    return self.msg
 
-        # Should not raise
-        handler.emit(LogRecord())
+            handler.emit(LogRecord())
 
     def test_auto_configure_sentry(self):
         """Test auto-configuration function."""
-        # Setup with before_send
         captured_events = []
 
         def before_send(event, hint):
@@ -649,52 +650,38 @@ class TestSentryIntegration:
             before_send=before_send,
         )
 
-        from logxide.sentry_integration import auto_configure_sentry
+        try:
+            from logxide.sentry_integration import auto_configure_sentry
 
-        # Should detect Sentry and create handler
-        handler = auto_configure_sentry()
-        assert handler is not None
-        assert handler.is_available
+            handler = auto_configure_sentry()
+            assert handler is not None
+            assert handler.is_available
 
-        # Test explicit disable
-        handler = auto_configure_sentry(enable=False)
-        assert handler is None
-
-        # Cleanup
-        client = sentry_sdk.Hub.current.client
-        if client:
-            client.close()
+            handler = auto_configure_sentry(enable=False)
+            assert handler is None
+        finally:
+            _restore_sentry_client(None)
 
     def test_integration_with_logxide(self, sentry_init):
         """Test full integration with LogXide logging."""
-        # Import LogXide after Sentry is configured
         from logxide import logging
 
-        # Create logger
         logger = logging.getLogger("integration.test")
 
-        # Log messages at different levels
         logger.debug("Debug message - should not go to Sentry")
         logger.info("Info message - should not go to Sentry")
         logger.warning("Warning message - should go to Sentry")
         logger.error("Error message - should go to Sentry")
 
-        # Log exception
         try:
             raise ValueError("Test exception")
         except ValueError:
             logger.exception("Exception occurred")
 
-        # Flush logs and sentry queue
         logging.flush()
         sentry_sdk.flush(timeout=2.0)
 
-        # Note: LogXide creates its own Sentry handler that doesn't use the test's before_send
-        # This is expected behavior - the messages go to the actual Sentry (which is mocked with fake DSN)
-        # We verify that the integration works without errors
-
-        # Basic verification that LogXide integration works
-        assert True  # If we get here without errors, the integration is working
+        assert True
 
 
 @pytest.mark.integration
@@ -704,22 +691,15 @@ class TestSentryIntegrationEnd2End:
     @pytest.fixture(autouse=True)
     def setup_teardown(self):
         """Setup and teardown for each test."""
-        original_client = sentry_sdk.Hub.current.client
+        original_client = _get_active_sentry_client()
         yield
-        test_client = sentry_sdk.Hub.current.client
-        if test_client and test_client is not original_client:
-            test_client.close()
-        if original_client:
-            sentry_sdk.Hub.current.bind_client(original_client)
-        else:
-            sentry_sdk.Hub.current.bind_client(None)
+        _restore_sentry_client(original_client)
 
     def test_real_sentry_integration(self):
         """Test with real sentry-sdk."""
-        # Configure Sentry with a test DSN that doesn't send events
         sentry_sdk.init(
             dsn="https://1234567890abcdef@o123456.ingest.sentry.io/1234567",
-            before_send=lambda event, hint: None,  # Don't actually send
+            before_send=lambda event, hint: None,
         )
 
         from logxide.sentry_integration import SentryHandler
@@ -727,35 +707,28 @@ class TestSentryIntegrationEnd2End:
         handler = SentryHandler()
         assert handler.is_available
 
-        # Create a test record
         record = Mock()
-        record.levelno = 40  # ERROR
+        record.levelno = 40
         record.levelname = "ERROR"
         record.name = "test"
         record.getMessage.return_value = "Test error"
         record.exc_info = None
         record.__dict__ = {"levelno": 40, "levelname": "ERROR", "name": "test"}
 
-        # Should not raise exceptions
         handler.emit(record)
         handler.flush()
 
     def test_logxide_with_real_sentry(self):
         """Test LogXide auto-install with real Sentry."""
-        # Configure Sentry with a test DSN that doesn't send events
         sentry_sdk.init(
             dsn="https://1234567890abcdef@o123456.ingest.sentry.io/1234567",
-            before_send=lambda event, hint: None,  # Don't actually send
+            before_send=lambda event, hint: None,
         )
 
-        # Import LogXide after Sentry configuration
         from logxide import logging
 
-        # Should work without errors
         logger = logging.getLogger("test")
         logger.error("Test error message")
-
-        # Flush to ensure all messages are processed
         logging.flush()
 
 

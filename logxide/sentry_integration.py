@@ -6,10 +6,40 @@ automatically sending log events at WARNING level and above to Sentry
 when it's configured in the project.
 """
 
+import contextlib
 import sys
 from typing import Any, Literal, cast
 
 from .compat_handlers import CRITICAL, ERROR, WARNING, Handler
+
+
+def _is_sentry_configured(sentry_sdk: Any) -> bool:
+    """Check whether sentry-sdk has an active client across SDK 1.x, 2.x, and 3.x."""
+    is_initialized = getattr(sentry_sdk, "is_initialized", None)
+    if callable(is_initialized):
+        return bool(is_initialized())
+
+    get_client = getattr(sentry_sdk, "get_client", None)
+    if callable(get_client):
+        client = get_client()
+        is_active = getattr(client, "is_active", None)
+        if callable(is_active):
+            return bool(is_active())
+
+    hub_cls = getattr(sentry_sdk, "Hub", None)
+    if hub_cls is not None:
+        return getattr(hub_cls.current, "client", None) is not None
+
+    return False
+
+
+def _enter_sentry_scope(sentry_sdk: Any) -> Any:
+    """Return an isolated per-event scope across SDK 1.x, 2.x, and 3.x."""
+    for method_name in ("new_scope", "push_scope", "configure_scope"):
+        scope_fn = getattr(sentry_sdk, method_name, None)
+        if callable(scope_fn):
+            return scope_fn()
+    return contextlib.nullcontext(None)
 
 
 class SentryHandler(Handler):
@@ -43,15 +73,7 @@ class SentryHandler(Handler):
             import sentry_sdk
 
             self._sentry_sdk = sentry_sdk
-
-            # Check if Sentry is actually configured
-            hub = sentry_sdk.Hub.current
-            if hub.client is not None:
-                self._sentry_available = True
-            else:
-                # Sentry SDK is available but not configured
-                self._sentry_available = False
-
+            self._sentry_available = _is_sentry_configured(sentry_sdk)
         except ImportError:
             # Sentry SDK is not installed
             self._sentry_available = False
@@ -124,23 +146,24 @@ class SentryHandler(Handler):
         if hasattr(record, "process"):
             tags["process"] = str(record.process)
 
-        # Send the event
-        with self._sentry_sdk.configure_scope() as scope:
-            # Set tags
-            for key, value in tags.items():
-                scope.set_tag(key, value)
+        # Send the event in a child scope so tags/extras/level do not leak across events
+        with _enter_sentry_scope(self._sentry_sdk) as scope:
+            if scope is not None:
+                for key, value in tags.items():
+                    scope.set_tag(key, value)
 
-            # Set extra context
-            for key, value in extra.items():
-                scope.set_extra(key, value)
+                for key, value in extra.items():
+                    scope.set_extra(key, value)
 
-            # Set level
-            scope.level = sentry_level
+                if hasattr(scope, "set_level"):
+                    scope.set_level(sentry_level)
+                else:
+                    scope.level = sentry_level
 
             # Check if this is an exception record
             if hasattr(record, "exc_info") and record.exc_info:
                 # This is an exception - capture it with the exception info
-                self._sentry_sdk.capture_exception(error=record.exc_info)
+                self._sentry_sdk.capture_exception(record.exc_info)
             else:
                 # Regular log message - capture as message
                 self._sentry_sdk.capture_message(message, level=sentry_level)
@@ -292,8 +315,7 @@ def auto_configure_sentry(enable: bool | None = None) -> SentryHandler | None:
         import sentry_sdk
 
         # Check if Sentry is configured
-        hub = sentry_sdk.Hub.current
-        if hub.client is None and enable is not True:
+        if not _is_sentry_configured(sentry_sdk) and enable is not True:
             # Sentry SDK available but not configured, and not explicitly enabled
             return None
 

@@ -165,13 +165,18 @@ For the complete compatibility matrix, see [Compatibility](compatibility.md).
 # Loguru
 # notest
 from loguru import logger
+
 logger.add("app.log", rotation="10 MB")
 logger.info("Hello {}", "world")
 
 # LogXide equivalent
 from logxide import logging
-logging.basicConfig(level=logging.INFO, filename="app.log",
-                    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+logging.basicConfig(
+    level=logging.INFO,
+    filename="app.log",
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
 logger = logging.getLogger(__name__)
 logger.info("Hello %s", "world")
 ```
@@ -182,10 +187,12 @@ logger.info("Hello %s", "world")
 # LogXide
 # notest
 from logxide import logging
+
 logger = logging.getLogger(__name__)
 logger.info("Request from %s", ip)
 
 # Loguru equivalent
 from loguru import logger
+
 logger.info("Request from {}", ip)
 ```

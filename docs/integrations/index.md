@@ -11,8 +11,7 @@ from logxide import logging
 
 # Configure logging as you normally would
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 
 # Use standard logging throughout your application
@@ -36,9 +35,9 @@ Use structured formats for better observability:
 ```python
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - '
-           '[%(process)d:%(thread)d] - %(funcName)s:%(lineno)d - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
+    format="%(asctime)s - %(name)s - %(levelname)s - "
+    "[%(process)d:%(thread)d] - %(funcName)s:%(lineno)d - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 ```
 
@@ -47,10 +46,10 @@ logging.basicConfig(
 Organize loggers for granular control:
 
 ```python
-app_logger = logging.getLogger('myapp')
-db_logger = logging.getLogger('myapp.database')
-auth_logger = logging.getLogger('myapp.auth')
-api_logger = logging.getLogger('myapp.api')
+app_logger = logging.getLogger("myapp")
+db_logger = logging.getLogger("myapp.database")
+auth_logger = logging.getLogger("myapp.auth")
+api_logger = logging.getLogger("myapp.api")
 ```
 
 ### 3. Context Information
@@ -58,9 +57,9 @@ api_logger = logging.getLogger('myapp.api')
 Include relevant context in log messages:
 
 ```python
-logger.info(f'User {user_id} accessed {endpoint} from {ip_address}')
-logger.info(f'Database query completed in {duration:.3f}s')
-logger.info(f'[{transaction_id}] Processing payment for user {user_id}')
+logger.info(f"User {user_id} accessed {endpoint} from {ip_address}")
+logger.info(f"Database query completed in {duration:.3f}s")
+logger.info(f"[{transaction_id}] Processing payment for user {user_id}")
 ```
 
 ### 4. Proper Flush
@@ -72,6 +71,7 @@ Always flush before shutdown:
 @app.on_event("shutdown")
 async def shutdown_event():
     logging.flush()
+
 
 # After critical operations
 try:
@@ -106,12 +106,11 @@ except Exception as e:
 from logxide import logging
 
 logging.basicConfig(
-    level=logging.DEBUG,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=logging.DEBUG, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 
 # Enable debug for specific components
-logging.getLogger('werkzeug').setLevel(logging.DEBUG)  # Flask
-logging.getLogger('django').setLevel(logging.DEBUG)    # Django
-logging.getLogger('uvicorn').setLevel(logging.DEBUG)   # FastAPI
+logging.getLogger("werkzeug").setLevel(logging.DEBUG)  # Flask
+logging.getLogger("django").setLevel(logging.DEBUG)  # Django
+logging.getLogger("uvicorn").setLevel(logging.DEBUG)  # FastAPI
 ```

@@ -74,6 +74,14 @@ def local_http_sink(*, release=None, status=200):
             pass
 
     class Server(HTTPServer):
+        def server_bind(self):
+            import socketserver
+
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = port
+
         def handle_error(self, request, client_address):
             # HTTPServer calls this inside its exception handler.
             errors.append(sys.exception())

@@ -196,18 +196,24 @@ def test_r5_error_callbacks_invoked_outside_locks(kind, tmp_path):
 
         saved_limit = None
         saved_fd = None
+        saved_win_handle = None
         lock_f = None
         is_bad_record = False
 
         if kind == 'Stream':
             saved_fd = os.dup(1)
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            os.dup2(write_fd, 1)
+            os.close(write_fd)
             if sys.platform == 'win32':
-                os.close(1)
-            else:
-                read_fd, write_fd = os.pipe()
-                os.close(read_fd)
-                os.dup2(write_fd, 1)
-                os.close(write_fd)
+                import ctypes, msvcrt
+                k32 = ctypes.windll.kernel32
+                k32.GetStdHandle.argtypes = [ctypes.c_uint32]
+                k32.GetStdHandle.restype = ctypes.c_void_p
+                k32.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+                saved_win_handle = k32.GetStdHandle(0xFFFFFFF5)
+                k32.SetStdHandle(0xFFFFFFF5, msvcrt.get_osfhandle(1))
         elif resource is not None:
             saved_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
             if hasattr(signal, 'SIGXFSZ'):
@@ -233,6 +239,8 @@ def test_r5_error_callbacks_invoked_outside_locks(kind, tmp_path):
             if saved_fd is not None:
                 os.dup2(saved_fd, 1)
                 os.close(saved_fd)
+            if saved_win_handle is not None:
+                ctypes.windll.kernel32.SetStdHandle(0xFFFFFFF5, saved_win_handle)
             if saved_limit is not None and resource is not None:
                 resource.setrlimit(resource.RLIMIT_FSIZE, saved_limit)
             if lock_f is not None:
@@ -263,7 +271,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def log_message(self, *args):
         pass
-with HTTPServer(('127.0.0.1', 0), Handler) as server:
+class LoopbackServer(HTTPServer):
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
+with LoopbackServer(('127.0.0.1', 0), Handler) as server:
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     print(json.dumps({'port': server.server_port}), flush=True)

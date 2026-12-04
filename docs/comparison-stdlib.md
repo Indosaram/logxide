@@ -77,10 +77,12 @@ For standard use cases, transitioning to LogXide is as simple as changing your i
 ```python
 # Before
 import logging
+
 logger = logging.getLogger(__name__)
 
 # After — same API for common patterns, drastically faster
 from logxide import logging
+
 logger = logging.getLogger(__name__)
 ```
 
@@ -89,6 +91,7 @@ Django and FastAPI `dictConfig` setups also work transparently:
 ```python
 # notest
 from logxide.config import dictConfig
+
 dictConfig(LOGGING_CONFIG)  # Transparently promotes stdlib handlers to LogXide
 ```
 

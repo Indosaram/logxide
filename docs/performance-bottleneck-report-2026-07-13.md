@@ -290,6 +290,7 @@ Sentry 설치는 설정된 package index에 접근하는 선택적 네트워크 
 ```python
 import gc, statistics, timeit
 
+
 def measure(fn, number, repeat=7):
     for _ in range(20_000):
         fn()
@@ -343,9 +344,7 @@ Stream은 child process가 native `register_stream_handler("stdout", 10, "%(mess
 HTTP 포화는 `ThreadingHTTPServer(("127.0.0.1", 0), handler)`가 POST마다 100ms 대기한 뒤 200을 반환하도록 하고, raw handler를 아래처럼 구성했다. 50회 개별 호출 시간을 저장한 후 1.5초 기다려 server 수신 수를 셌다.
 
 ```python
-h = logxide.RustHTTPHandler(
-    local_url, capacity=1, batch_size=1, flush_interval=60
-)
+h = logxide.RustHTTPHandler(local_url, capacity=1, batch_size=1, flush_interval=60)
 logger.addHandler(h)
 for i in range(50):
     t0 = time.perf_counter()

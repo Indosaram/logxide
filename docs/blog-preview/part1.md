@@ -37,6 +37,7 @@ logger = logging.getLogger("myapp")
 
 app = Flask(__name__)
 
+
 @app.route("/")
 def index():
     logger.info("Request received")
@@ -93,13 +94,16 @@ logger = logging.getLogger("myapp")
 
 app = FastAPI()
 
+
 @app.get("/")
 async def root():
     logger.info("Root endpoint accessed")
     return {"message": "Hello"}
 
+
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)
 ```
 
@@ -115,13 +119,14 @@ LogXide does it automatically:
 
 ```python
 import sentry_sdk
+
 sentry_sdk.init(dsn="https://your-dsn@sentry.io/123")
 
 from logxide import logging
 
 logger = logging.getLogger(__name__)
 logger.error("Payment failed for user 42")  # → automatically sent to Sentry
-logger.info("User logged in")               # → added as Sentry breadcrumb
+logger.info("User logged in")  # → added as Sentry breadcrumb
 ```
 
 LogXide checks for sentry_sdk at import time. It looks for `Hub.current.client`. If it finds it, the integration configures itself.
@@ -149,10 +154,7 @@ Want to ship logs to Grafana Loki, Datadog, Honeycomb, or any OTLP-compatible ba
 ```python
 from logxide import OTLPHandler, logging
 
-handler = OTLPHandler(
-    url="http://localhost:4318/v1/logs",
-    service_name="my-api"
-)
+handler = OTLPHandler(url="http://localhost:4318/v1/logs", service_name="my-api")
 
 logger = logging.getLogger("myapp")
 logger.addHandler(handler)

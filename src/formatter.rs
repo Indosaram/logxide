@@ -353,6 +353,11 @@ impl PythonFormatter {
                 } => (name.as_str(), *left_align, *zero_pad, *width),
             };
 
+            if name == "message" && width == 0 {
+                record.write_message_into(result)?;
+                continue;
+            }
+
             let mut int_buf = itoa::Buffer::new();
             let owned: String;
 
