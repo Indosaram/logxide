@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
 ### Added
 - **Pure-Rust GIL-free `%`-args formatting fast path (P1-3).** Common positional and mapping `%` specifiers (`%s`, `%d`/`%i`/`%u`, `%x`/`%X`, `%%`, `-`/`0` flags, width padding, and `%(key)s`/`%(key)d`) now format directly into the thread-local formatter buffer in Rust without re-acquiring the Python GIL or allocating intermediate `String`/`PyTuple` objects, falling back to `str.__mod__` for complex specifiers and exact error reporting.
-- **Official Python 3.15 and 3.15t support.** Upgraded `pyo3` to `0.30` (`0.30.1`), declared `#[pymodule(gil_used = false)]`, marked `PyLogger` as `#[pyclass(frozen)]` with interior-mutable `&self` on `setLevel` (eliminating `Already borrowed` races under free-threaded CPython 3.15t), and enabled Python 3.15 across CI, benchmark, and multi-platform wheel release workflows.
+- **Official Python 3.15 and free-threaded 3.15t support.** Upgraded `pyo3` to `0.30` (`0.30.1`), declared `#[pymodule(gil_used = false)]`, marked `PyLogger` as `#[pyclass(frozen)]` with interior-mutable `&self` on `setLevel` (eliminating `Already borrowed` races under free-threaded CPython 3.15t), added PEP 814 `frozendict` support across `%(key)s` mapping args, `extra`, and `HTTPHandler(global_context=...)`, and enabled Python 3.15 across CI, benchmark, and multi-platform wheel release workflows.
 
 ### Fixed
 - **Sentry SDK 3.x compatibility (`sentry-sdk >= 3.0.0`).** Replaced removed `sentry_sdk.Hub.current`, `configure_scope()`, and `scope.level` assignments with version-agnostic `is_initialized()` / `get_client()`, `new_scope()`, and `scope.set_level()` calls while retaining 1.x and 2.x support.
