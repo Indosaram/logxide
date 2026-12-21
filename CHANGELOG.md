@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-21
+
+### Fixed
+- **OTLP HTTP protobuf payload compliance (`OTLPHandler`).** Wrapped serialized `ResourceLogs` in an `ExportLogsServiceRequest` envelope (instead of encoding a bare `ResourceLogs` message) so standard OTLP/HTTP collectors decode payloads cleanly, and included `record.extra` attributes alongside built-in record metadata (excluding duplicate keys).
+- **Async worker flush/ack reliability (`HTTPHandler`, `OTLPHandler`).** Fixed a race where `flush()` returned before background worker threads finished flushing queued batches; each worker now waits on a per-flush acknowledgement channel and properly propagates errors/shutdown.
+- **Root logger propagation & Rust handler wrappers.** Fixed `dispatch_snapshot()` so child loggers propagating to root also invoke global Rust handler wrappers (`GLOBAL_RUST_WRAPPERS`), and ensured `clear_handlers()` resets `CALLER_INFO_COUNT` / `CALLER_INFO_REQUIRED` so clearing a caller-info handler does not leave permanent `_getframe()` overhead active.
+- **File handler durability & GIL release.** `PyFileHandler.close()` and `PyRotatingFileHandler.close()` now flush buffered writes before dropping the file handle, and `flush()` releases the Python GIL via `py.detach` to avoid stalling other Python threads during disk I/O.
+- **Bounded `DropOldest` retry & `parking_lot::Mutex` adoption.** Capped `DropOldest` retry loops (`MAX_DROP_OLDEST_RETRIES = 64`) to prevent CPU spin under heavy contention, and replaced remaining `std::sync::Mutex` locks with `parking_lot::Mutex` across core dispatch, globals, logger, and handler state.
+- **Stdlib compatibility & integrations.**
+  - `StreamHandler` now honors `stream=None` defaulting to `sys.stderr` and properly forwards `setStream()` / `flush()` / `close()`.
+  - `basicConfig(force=True, ...)` clears existing root handlers and applies formatting/level consistently.
+  - `logging.disable()` synchronizes cleanly with the Rust fast-path threshold.
+  - `InterceptHandler` avoids infinite recursion and preserves original record level/message when bridging stdlib logging.
+  - Sentry breadcrumb integration guards against missing/uninitialized clients without leaking errors.
+  - Updated `.pyi` type stubs to match runtime signatures (`pyright` clean).
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
