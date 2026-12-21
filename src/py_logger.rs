@@ -938,7 +938,30 @@ impl PyLogger {
 
     #[getter]
     fn handlers(&self, py: Python) -> PyResult<Py<PyAny>> {
-        Ok(PyList::empty(py).into())
+        let items: Vec<Py<PyAny>> = if self.fast_logger.name.as_ref() == "root" {
+            let mut v = Vec::new();
+            for e in GLOBAL_RUST_WRAPPERS.lock().iter() {
+                if let Some(ref w) = e.wrapper {
+                    v.push(w.clone_ref(py));
+                }
+            }
+            for e in GLOBAL_PY_HANDLERS.lock().iter() {
+                v.push(e.obj.clone_ref(py));
+            }
+            v
+        } else {
+            let mut v = Vec::new();
+            for e in self.rust_dispatch.lock().iter() {
+                if let Some(ref w) = e.wrapper {
+                    v.push(w.clone_ref(py));
+                }
+            }
+            for e in self.py_dispatch.lock().iter() {
+                v.push(e.obj.clone_ref(py));
+            }
+            v
+        };
+        Ok(PyList::new(py, &items)?.into())
     }
 
     #[setter]

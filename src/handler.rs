@@ -1452,6 +1452,7 @@ impl OTLPHandler {
         sink_acknowledged: &AtomicU64,
         delivery_failed: &AtomicU64,
     ) {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
         use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
         use opentelemetry_proto::tonic::logs::v1::{
             LogRecord as OtlpLogRecord, ResourceLogs, ScopeLogs,
@@ -1578,7 +1579,10 @@ impl OTLPHandler {
             ..Default::default()
         };
 
-        let payload = resource_logs.encode_to_vec();
+        let export_request = ExportLogsServiceRequest {
+            resource_logs: vec![resource_logs],
+        };
+        let payload = export_request.encode_to_vec();
 
         let mut request = agent
             .post(url)

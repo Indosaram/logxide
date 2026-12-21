@@ -158,8 +158,8 @@ impl PyFileHandler {
         Ok(())
     }
 
-    fn flush(&self) -> PyResult<()> {
-        self.inner.flush();
+    fn flush(&self, py: Python) -> PyResult<()> {
+        py.detach(|| self.inner.flush());
         Ok(())
     }
 
@@ -358,8 +358,8 @@ impl PyRotatingFileHandler {
         Ok(())
     }
 
-    fn flush(&self) -> PyResult<()> {
-        self.inner.flush();
+    fn flush(&self, py: Python) -> PyResult<()> {
+        py.detach(|| self.inner.flush());
         Ok(())
     }
 

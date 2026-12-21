@@ -236,7 +236,11 @@ pub fn clear_handlers(py: Python) -> PyResult<()> {
     });
     HANDLERS.store(Arc::new(Vec::new()));
     GLOBAL_RUST_WRAPPERS.lock().clear();
-    GLOBAL_PY_HANDLERS.lock().clear();
+    for entry in GLOBAL_PY_HANDLERS.lock().drain(..) {
+        if entry.needs_caller {
+            decrement_caller_info();
+        }
+    }
     Ok(())
 }
 

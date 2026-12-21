@@ -311,6 +311,12 @@ class FileHandler(logging.FileHandler):
         else:
             self._inner.flush()
 
+    def close(self):
+        """Flush the native Rust writer before closing."""
+        if self._inner is not None:
+            self._inner.flush()
+        super().close()
+
 
 class StreamHandler(logging.StreamHandler):
     def __init__(self, stream=None):
@@ -533,6 +539,12 @@ class RotatingFileHandler(logging.handlers.RotatingFileHandler):
         else:
             self._inner.flush()
 
+    def close(self):
+        """Flush the native Rust writer before closing."""
+        if self._inner is not None:
+            self._inner.flush()
+        super().close()
+
 
 class TimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
     """Stdlib timed rotation and retention, with optional synchronous gzip backups."""
@@ -682,13 +694,24 @@ class OTLPHandler(logging.Handler):
     def __init__(
         self,
         url,
-        service_name,
+        service_name="unknown_service",
         headers=None,
+        capacity=10000,
+        batch_size=1000,
+        flush_interval=30,
+        error_callback=None,
         overflow="block",
     ):
         super().__init__()
         self._inner = logxide.OTLPHandler(
-            url=url, service_name=service_name, headers=headers, overflow=overflow
+            url=url,
+            service_name=service_name,
+            headers=headers,
+            capacity=capacity,
+            batch_size=batch_size,
+            flush_interval=flush_interval,
+            error_callback=error_callback,
+            overflow=overflow,
         )
 
     def setLevel(self, level):

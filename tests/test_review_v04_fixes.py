@@ -427,3 +427,158 @@ def test_custom_level_name_sync_and_log_string_level_and_rotation(tmp_path):
 
     assert rot_file.exists()
     assert (tmp_path / "rot.log.1").exists()
+
+
+def test_otlp_payload_wraps_export_logs_service_request_and_exposes_tuning_kwargs():
+    """OTLPHandler must send ExportLogsServiceRequest protobuf and accept tuning kwargs."""
+    srv = _CaptureServer()
+    try:
+        handler = OTLPHandler(
+            srv.url,
+            service_name="svc-otlp-r2",
+            capacity=128,
+            batch_size=16,
+            flush_interval=60,
+            error_callback=None,
+        )
+        logger = logxide.getLogger("test.v04.otlp_r2")
+        logger.setLevel(logxide.DEBUG)
+        logger.propagate = False
+        logger.addHandler(handler)
+        try:
+            logger.info("otlp-r2-body")
+            handler.flush()
+            assert len(srv.requests) == 1
+            raw = srv.requests[0][1]
+            # ExportLogsServiceRequest.resource_logs is field 1, wire type 2 -> tag 0x0a.
+            assert raw[0] == 0x0A
+            # Decode varint length of the outer ResourceLogs element
+            idx = 1
+            length = 0
+            shift = 0
+            while True:
+                b = raw[idx]
+                idx += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            inner = raw[idx : idx + length]
+            # Inside ResourceLogs, field 1 (resource) also has tag 0x0a.
+            assert inner[0] == 0x0A
+            assert b"svc-otlp-r2" in inner
+            assert b"otlp-r2-body" in inner
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+    finally:
+        srv.close()
+
+
+def test_file_and_rotating_close_flushes_native_buffer(tmp_path):
+    """Calling close() without explicit flush() must flush native Rust BufWriter."""
+    f1 = tmp_path / "close_flush.log"
+    fh = FileHandler(str(f1))
+    logger = logxide.getLogger("test.v04.close_flush_file")
+    logger.setLevel(logxide.DEBUG)
+    logger.propagate = False
+    logger.addHandler(fh)
+    try:
+        logger.info("buffered-info-line")
+    finally:
+        fh.close()
+        logger.removeHandler(fh)
+    assert "buffered-info-line" in f1.read_text(encoding="utf-8")
+
+    f2 = tmp_path / "close_flush_rot.log"
+    rh = RotatingFileHandler(str(f2), maxBytes=1024 * 1024, backupCount=2)
+    logger2 = logxide.getLogger("test.v04.close_flush_rot")
+    logger2.setLevel(logxide.DEBUG)
+    logger2.propagate = False
+    logger2.addHandler(rh)
+    try:
+        logger2.info("buffered-rot-line")
+    finally:
+        rh.close()
+        logger2.removeHandler(rh)
+    assert "buffered-rot-line" in f2.read_text(encoding="utf-8")
+
+
+def test_intercept_handler_preserves_dict_args_extra_and_stack_info():
+    """InterceptHandler must handle dict args, extra fields, and stack_info."""
+    from logxide import MemoryHandler
+    from logxide.interceptor import InterceptHandler
+
+    logger = logxide.getLogger("test.v04.intercept_dict")
+    logger.setLevel(logxide.DEBUG)
+    logger.propagate = False
+    mem = MemoryHandler()
+    logger.addHandler(mem)
+    try:
+        rec = stdlib_logging.LogRecord(
+            "test.v04.intercept_dict",
+            20,
+            "src.py",
+            42,
+            "hello %(user)s",
+            ({"user": "alice"},),
+            None,
+            sinfo="Stack (most recent call last):\n  frame",
+        )
+        assert isinstance(rec.args, dict)
+        rec.trace_id = "trace-777"
+        InterceptHandler().emit(rec)
+        logxide.flush()
+        assert len(mem.records) == 1
+        got = mem.records[0]
+        assert got.getMessage() == "hello alice"
+        assert got.trace_id == "trace-777"
+        assert got.stack_info and "Stack (most recent call last):" in got.stack_info
+    finally:
+        logger.removeHandler(mem)
+
+
+def test_pylogger_handlers_reflects_attached_handlers():
+    """PyLogger.handlers must reflect added/removed handlers."""
+    from logxide import MemoryHandler
+
+    logger = logxide.getLogger("test.v04.handlers_list")
+    logger.propagate = False
+    mem = MemoryHandler()
+    assert mem not in logger.handlers
+    logger.addHandler(mem)
+    try:
+        assert mem in logger.handlers
+    finally:
+        logger.removeHandler(mem)
+    assert mem not in logger.handlers
+
+
+def test_clear_handlers_resets_caller_info_requirement():
+    """clear_handlers() must decrement CALLER_INFO_COUNT so caller introspection resets."""
+    import subprocess
+    import sys
+
+    code = (
+        "import logging as stdlib, logxide\n"
+        "class H(stdlib.Handler):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.linenos = []\n"
+        "    def emit(self, r):\n"
+        "        self.linenos.append(r.lineno)\n"
+        "root = logxide.getLogger()\n"
+        "root.setLevel(logxide.DEBUG)\n"
+        "h1 = H()\n"
+        "h1.setFormatter(stdlib.Formatter('%(lineno)d %(message)s'))\n"
+        "root.addHandler(h1)\n"
+        "logxide.getLogger('a').info('one')\n"
+        "assert h1.linenos and h1.linenos[0] > 0, h1.linenos\n"
+        "logxide.clear_handlers()\n"
+        "h2 = H()\n"
+        "root.addHandler(h2)\n"
+        "logxide.getLogger('a').info('two')\n"
+        "assert h2.linenos == [0], h2.linenos\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
