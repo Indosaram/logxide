@@ -163,10 +163,13 @@ fn parse_plan(format_str: &str) -> Vec<Token> {
                         chars.next();
                     }
 
-                    let mut width = 0;
+                    let mut width: usize = 0;
                     while let Some(&(_, ch)) = chars.peek() {
                         if ch.is_ascii_digit() {
-                            width = width * 10 + ch.to_digit(10).unwrap() as usize;
+                            width = width
+                                .saturating_mul(10)
+                                .saturating_add(ch.to_digit(10).unwrap() as usize)
+                                .min(4096);
                             chars.next();
                         } else {
                             break;
@@ -456,6 +459,10 @@ impl PythonFormatter {
         if let Some(ref exc_text) = record.exc_text {
             result.push('\n');
             result.push_str(exc_text);
+        }
+        if let Some(ref stack_info) = record.stack_info {
+            result.push('\n');
+            result.push_str(stack_info);
         }
         Ok(())
     }

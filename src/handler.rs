@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -121,15 +121,21 @@ pub enum StreamDestination {
     Stderr,
 }
 
+type FlushAck = Option<crossbeam_channel::Sender<()>>;
+
+const MAX_DROP_OLDEST_RETRIES: usize = 64;
+
 pub struct StreamHandler {
     sender: crossbeam_channel::Sender<String>,
     drop_rx: crossbeam_channel::Receiver<String>,
-    flush_signal: crossbeam_channel::Sender<()>,
-    flush_done: crossbeam_channel::Receiver<()>,
+    flush_signal: crossbeam_channel::Sender<FlushAck>,
     level: AtomicI64,
     dispatch_mode: AtomicU8,
     overflow: OverflowStrategy,
     flush_timeout: Duration,
+    shutdown: Arc<AtomicBool>,
+    stopped: AtomicBool,
+    join_handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
     emitted: AtomicU64,
     queue_dropped: AtomicU64,
     formatter: parking_lot::Mutex<Arc<dyn Formatter + Send + Sync>>,
@@ -140,22 +146,36 @@ impl StreamHandler {
     fn new_with_dest(dest: StreamDestination) -> Self {
         let (tx, rx) = crossbeam_channel::bounded::<String>(8192);
         let drop_rx = rx.clone();
-        let (flush_tx, flush_rx) = crossbeam_channel::bounded::<()>(1);
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (flush_tx, flush_rx) = crossbeam_channel::bounded::<FlushAck>(32);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = shutdown.clone();
 
         let error_callback = Arc::new(parking_lot::Mutex::new(None));
         let worker_callback = error_callback.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("logxide-stream".into())
             .spawn(move || {
                 loop {
-                    // Check for flush signal
-                    if flush_rx.try_recv().is_ok() {
-                        // Drain all pending messages
+                    // Drain any explicit flush requests
+                    while let Ok(ack) = flush_rx.try_recv() {
                         while let Ok(msg) = rx.try_recv() {
                             Self::write_to_dest(dest, &msg, &worker_callback);
                         }
-                        let _ = done_tx.try_send(());
+                        if let Some(ack_tx) = ack {
+                            let _ = ack_tx.try_send(());
+                        }
+                    }
+
+                    if shutdown_clone.load(Ordering::Relaxed) {
+                        while let Ok(msg) = rx.try_recv() {
+                            Self::write_to_dest(dest, &msg, &worker_callback);
+                        }
+                        while let Ok(ack) = flush_rx.try_recv() {
+                            if let Some(ack_tx) = ack {
+                                let _ = ack_tx.try_send(());
+                            }
+                        }
+                        break;
                     }
 
                     match rx.recv_timeout(Duration::from_millis(50)) {
@@ -164,11 +184,14 @@ impl StreamHandler {
                         }
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            // Drain remaining
                             while let Ok(msg) = rx.try_recv() {
                                 Self::write_to_dest(dest, &msg, &worker_callback);
                             }
-                            let _ = done_tx.try_send(());
+                            while let Ok(ack) = flush_rx.try_recv() {
+                                if let Some(ack_tx) = ack {
+                                    let _ = ack_tx.try_send(());
+                                }
+                            }
                             break;
                         }
                     }
@@ -180,11 +203,13 @@ impl StreamHandler {
             sender: tx,
             drop_rx,
             flush_signal: flush_tx,
-            flush_done: done_rx,
             level: AtomicI64::new(10),
             dispatch_mode: AtomicU8::new(DispatchMode::Native as u8),
             overflow: OverflowStrategy::DropNewest,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
+            shutdown,
+            stopped: AtomicBool::new(false),
+            join_handle: parking_lot::Mutex::new(Some(handle)),
             emitted: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             formatter: parking_lot::Mutex::new(default_formatter()),
@@ -257,9 +282,13 @@ impl StreamHandler {
             }
             OverflowStrategy::DropOldest => {
                 let mut output = output;
-                loop {
+                let mut sent = false;
+                for _ in 0..MAX_DROP_OLDEST_RETRIES {
                     match self.sender.try_send(output) {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
                         Err(crossbeam_channel::TrySendError::Full(returned)) => {
                             if self.drop_rx.try_recv().is_ok() {
                                 self.queue_dropped.fetch_add(1, Ordering::Relaxed);
@@ -267,10 +296,12 @@ impl StreamHandler {
                             output = returned;
                         }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                            self.queue_dropped.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                     }
+                }
+                if !sent {
+                    self.queue_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             OverflowStrategy::Block => {
@@ -296,6 +327,17 @@ impl StreamHandler {
             self.queue_dropped.load(Ordering::Relaxed),
         )
     }
+
+    pub fn shutdown(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.flush_signal.try_send(None);
+        if let Some(handle) = self.join_handle.lock().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Handler for StreamHandler {
@@ -316,8 +358,21 @@ impl Handler for StreamHandler {
     }
 
     fn flush(&self) {
-        let _ = self.flush_signal.try_send(());
-        let _ = self.flush_done.recv_timeout(Duration::from_secs(5));
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded::<()>(1);
+        if self
+            .flush_signal
+            .send_timeout(Some(ack_tx), Duration::from_secs(5))
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    fn shutdown(&self) {
+        StreamHandler::shutdown(self);
     }
 
     fn dispatch_mode(&self) -> DispatchMode {
@@ -333,6 +388,13 @@ impl Handler for StreamHandler {
     }
 
     fn add_filter(&mut self, _: Arc<dyn Filter + Send + Sync>) {}
+}
+
+impl Drop for StreamHandler {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.flush_signal.try_send(None);
+    }
 }
 
 // ============================================================================
@@ -454,7 +516,7 @@ impl Handler for FileHandler {
 // ============================================================================
 
 pub struct RotatingFileHandler {
-    writer: parking_lot::Mutex<BufWriter<File>>,
+    writer: parking_lot::Mutex<Option<BufWriter<File>>>,
     filename: PathBuf,
     max_bytes: u64,
     backup_count: u32,
@@ -475,7 +537,7 @@ impl RotatingFileHandler {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
 
         Ok(Self {
-            writer: parking_lot::Mutex::new(BufWriter::new(file)),
+            writer: parking_lot::Mutex::new(Some(BufWriter::new(file))),
             filename: path,
             max_bytes,
             backup_count,
@@ -537,25 +599,45 @@ impl RotatingFileHandler {
         backup
     }
 
-    /// Perform rotation.
+    /// Perform rotation. Closes the active file handle before renaming so Windows
+    /// does not reject the rename with ERROR_SHARING_VIOLATION.
     fn do_rotation(
         path: &Path,
         backup_count: u32,
-        writer: &mut BufWriter<File>,
+        writer: &mut Option<BufWriter<File>>,
         current_size: &std::sync::atomic::AtomicU64,
     ) -> std::io::Result<()> {
-        writer.flush()?;
+        if let Some(ref mut w) = writer {
+            w.flush()?;
+        }
+        // Drop the active BufWriter<File> so the OS file handle is closed prior to rename.
+        *writer = None;
 
         if backup_count > 0 {
             for i in (1..backup_count).rev() {
                 let src = Self::backup_filename(path, i);
                 let dst = Self::backup_filename(path, i + 1);
                 if src.exists() {
+                    #[cfg(windows)]
+                    if dst.exists() {
+                        let _ = std::fs::remove_file(&dst);
+                    }
                     std::fs::rename(&src, &dst)?;
                 }
             }
+            let backup_1 = Self::backup_filename(path, 1);
+            #[cfg(windows)]
+            if backup_1.exists() {
+                let _ = std::fs::remove_file(&backup_1);
+            }
             // Never truncate the active file unless its backup rename succeeded.
-            std::fs::rename(path, Self::backup_filename(path, 1))?;
+            if let Err(err) = std::fs::rename(path, backup_1) {
+                // Reopen the original file in append mode so subsequent writes still work.
+                if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
+                    *writer = Some(BufWriter::new(file));
+                }
+                return Err(err);
+            }
         }
 
         let file = OpenOptions::new()
@@ -563,7 +645,7 @@ impl RotatingFileHandler {
             .write(true)
             .truncate(true)
             .open(path)?;
-        *writer = BufWriter::new(file);
+        *writer = Some(BufWriter::new(file));
         current_size.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -586,16 +668,24 @@ impl Handler for RotatingFileHandler {
         let message_bytes = output.len() as u64 + 1;
 
         let result = (|| {
-            let mut writer = self.writer.lock();
+            let mut writer_guard = self.writer.lock();
             let cur = self.current_size.load(Ordering::Relaxed);
             if self.max_bytes > 0 && cur + message_bytes > self.max_bytes {
                 Self::do_rotation(
                     &self.filename,
                     self.backup_count,
-                    &mut writer,
+                    &mut writer_guard,
                     &self.current_size,
                 )?;
             }
+            if writer_guard.is_none() {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.filename)?;
+                *writer_guard = Some(BufWriter::new(file));
+            }
+            let writer = writer_guard.as_mut().unwrap();
             writeln!(writer, "{output}")?;
             self.current_size
                 .fetch_add(message_bytes, Ordering::Relaxed);
@@ -612,7 +702,11 @@ impl Handler for RotatingFileHandler {
     }
 
     fn flush(&self) {
-        let result = self.writer.lock().flush();
+        let result = self
+            .writer
+            .lock()
+            .as_mut()
+            .map_or(Ok(()), |writer| writer.flush());
         if let Err(error) = result {
             self.handle_error(format!("RotatingFileHandler flush failed: {error}"));
         }
@@ -640,15 +734,14 @@ impl Handler for RotatingFileHandler {
 pub struct HTTPHandler {
     sender: crossbeam_channel::Sender<LogRecord>,
     drop_rx: crossbeam_channel::Receiver<LogRecord>,
-    flush_signal: crossbeam_channel::Sender<()>,
-    flush_done: crossbeam_channel::Receiver<()>,
+    flush_signal: crossbeam_channel::Sender<FlushAck>,
     level: AtomicI64,
     flush_level: AtomicI64,
     shutdown: Arc<AtomicBool>,
     stopped: AtomicBool,
     overflow: OverflowStrategy,
     flush_timeout: Duration,
-    join_handle: Mutex<Option<JoinHandle<()>>>,
+    join_handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
     emitted: AtomicU64,
     queue_dropped: AtomicU64,
     sink_acknowledged: Arc<AtomicU64>,
@@ -716,10 +809,11 @@ impl HTTPHandler {
         batch_size: usize,
         flush_interval: u64,
     ) -> Self {
+        let capacity = capacity.max(1);
+        let batch_size = batch_size.max(1);
         let (s, r) = crossbeam_channel::bounded(capacity);
         let drop_rx = r.clone();
-        let (flush_tx, flush_rx) = crossbeam_channel::bounded::<()>(1);
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (flush_tx, flush_rx) = crossbeam_channel::bounded::<FlushAck>(32);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
 
@@ -760,7 +854,7 @@ impl HTTPHandler {
             };
 
             loop {
-                if matches!(flush_rx.try_recv(), Ok(())) {
+                while let Ok(ack) = flush_rx.try_recv() {
                     // Drain the queue to empty (batching) before signalling done, so a
                     // returning flush() has attempted every record enqueued at signal time.
                     while let Ok(rec) = r.try_recv() {
@@ -771,7 +865,9 @@ impl HTTPHandler {
                     }
                     send(&mut buffer);
                     last_flush = std::time::Instant::now();
-                    let _ = done_tx.try_send(());
+                    if let Some(ack_tx) = ack {
+                        let _ = ack_tx.try_send(());
+                    }
                 }
 
                 if shutdown_clone.load(Ordering::Relaxed) {
@@ -782,7 +878,11 @@ impl HTTPHandler {
                         }
                     }
                     send(&mut buffer);
-                    let _ = done_tx.try_send(());
+                    while let Ok(ack) = flush_rx.try_recv() {
+                        if let Some(ack_tx) = ack {
+                            let _ = ack_tx.try_send(());
+                        }
+                    }
                     break;
                 }
 
@@ -808,7 +908,11 @@ impl HTTPHandler {
                             }
                         }
                         send(&mut buffer);
-                        let _ = done_tx.try_send(());
+                        while let Ok(ack) = flush_rx.try_recv() {
+                            if let Some(ack_tx) = ack {
+                                let _ = ack_tx.try_send(());
+                            }
+                        }
                         break;
                     }
                 }
@@ -819,14 +923,13 @@ impl HTTPHandler {
             sender: s,
             drop_rx,
             flush_signal: flush_tx,
-            flush_done: done_rx,
             level: AtomicI64::new(10),
             flush_level: AtomicI64::new(40),
             shutdown,
             stopped: AtomicBool::new(false),
             overflow: config.overflow,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
-            join_handle: Mutex::new(Some(handle)),
+            join_handle: parking_lot::Mutex::new(Some(handle)),
             emitted: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             sink_acknowledged,
@@ -844,9 +947,13 @@ impl HTTPHandler {
             }
             OverflowStrategy::DropOldest => {
                 let mut record = record;
-                loop {
+                let mut sent = false;
+                for _ in 0..MAX_DROP_OLDEST_RETRIES {
                     match self.sender.try_send(record) {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
                         Err(crossbeam_channel::TrySendError::Full(returned)) => {
                             if self.drop_rx.try_recv().is_ok() {
                                 self.queue_dropped.fetch_add(1, Ordering::Relaxed);
@@ -854,10 +961,12 @@ impl HTTPHandler {
                             record = returned;
                         }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                            self.queue_dropped.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                     }
+                }
+                if !sent {
+                    self.queue_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             OverflowStrategy::Block => {
@@ -921,21 +1030,34 @@ impl HTTPHandler {
                 return Ok(Value::Array(records_with_context));
             }
             Python::attach(|py| {
-                let dynamic_context: HashMap<String, Value> = context_provider
-                    .as_ref()
-                    .and_then(|cb| {
-                        cb.call0(py).ok().and_then(|result| {
-                            let dict = result.cast_bound::<PyDict>(py).ok()?;
-                            let mut map = HashMap::new();
-                            for (k, v) in dict.iter() {
-                                if let Ok(key) = k.extract::<String>() {
-                                    map.insert(key, crate::py_logger::py_to_json_value(&v));
+                let dynamic_context: HashMap<String, Value> = match context_provider.as_ref() {
+                    Some(cb) => match cb.call0(py) {
+                        Ok(result) => {
+                            if let Ok(dict) = result.cast_bound::<PyDict>(py) {
+                                let mut map = HashMap::new();
+                                for (k, v) in dict.iter() {
+                                    if let Ok(key) = k.extract::<String>() {
+                                        map.insert(key, crate::py_logger::py_to_json_value(&v));
+                                    }
+                                }
+                                map
+                            } else {
+                                report_error("HTTPHandler context_provider did not return a dict");
+                                HashMap::new()
+                            }
+                        }
+                        Err(err) => {
+                            report_error(&format!("HTTPHandler context_provider failed: {err}"));
+                            if let Some(ref err_cb) = error_callback {
+                                if let Err(cb_err) = err_cb.call1(py, (err.to_string(),)) {
+                                    cb_err.write_unraisable(py, Some(err_cb.bind(py)));
                                 }
                             }
-                            Some(map)
-                        })
-                    })
-                    .unwrap_or_default();
+                            HashMap::new()
+                        }
+                    },
+                    None => HashMap::new(),
+                };
                 let mut records = records_with_context;
                 for value in &mut records {
                     if let Value::Object(ref mut obj) = value {
@@ -989,20 +1111,32 @@ impl HTTPHandler {
             }
             Err(e) => {
                 delivery_failed.fetch_add(batch_len, Ordering::Relaxed);
+                let err_msg = e.to_string();
                 if let Some(ref cb) = error_callback {
                     Python::attach(|py| {
-                        if let Err(error) = cb.call1(py, (e.to_string(),)) {
+                        if let Err(error) = cb.call1(py, (err_msg.clone(),)) {
                             error.write_unraisable(py, Some(cb.bind(py)));
                         }
                     });
+                } else {
+                    report_error(&format!("HTTPHandler delivery failed: {err_msg}"));
                 }
             }
         }
     }
 
     pub fn flush(&self) {
-        let _ = self.flush_signal.try_send(());
-        let _ = self.flush_done.recv_timeout(self.flush_timeout);
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded::<()>(1);
+        if self
+            .flush_signal
+            .send_timeout(Some(ack_tx), self.flush_timeout)
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(self.flush_timeout);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -1010,8 +1144,8 @@ impl HTTPHandler {
             return;
         }
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.flush_signal.try_send(());
-        if let Some(handle) = self.join_handle.lock().unwrap().take() {
+        let _ = self.flush_signal.try_send(None);
+        if let Some(handle) = self.join_handle.lock().take() {
             let _ = handle.join();
         }
     }
@@ -1053,7 +1187,7 @@ impl Handler for HTTPHandler {
         // Level-based flush: immediately flush if record level >= flush_level
         let flush_level = self.flush_level.load(Ordering::Relaxed);
         if record.levelno >= flush_level {
-            let _ = self.flush_signal.try_send(());
+            let _ = self.flush_signal.try_send(None);
         }
     }
 
@@ -1076,7 +1210,7 @@ impl Drop for HTTPHandler {
         // shutdown and dropping `sender` (which disconnects the channel) still terminates
         // the worker; explicit shutdown()/close() via py.detach performs the join.
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.flush_signal.try_send(());
+        let _ = self.flush_signal.try_send(None);
     }
 }
 
@@ -1087,14 +1221,13 @@ impl Drop for HTTPHandler {
 pub struct OTLPHandler {
     sender: crossbeam_channel::Sender<LogRecord>,
     drop_rx: crossbeam_channel::Receiver<LogRecord>,
-    flush_signal: crossbeam_channel::Sender<()>,
-    flush_done: crossbeam_channel::Receiver<()>,
+    flush_signal: crossbeam_channel::Sender<FlushAck>,
     level: AtomicI64,
     shutdown: Arc<AtomicBool>,
     stopped: AtomicBool,
     overflow: OverflowStrategy,
     flush_timeout: Duration,
-    join_handle: Mutex<Option<JoinHandle<()>>>,
+    join_handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
     emitted: AtomicU64,
     queue_dropped: AtomicU64,
     sink_acknowledged: Arc<AtomicU64>,
@@ -1139,10 +1272,11 @@ impl OTLPHandler {
         batch_size: usize,
         flush_interval: u64,
     ) -> Self {
+        let capacity = capacity.max(1);
+        let batch_size = batch_size.max(1);
         let (s, r) = crossbeam_channel::bounded(capacity);
         let drop_rx = r.clone();
-        let (flush_tx, flush_rx) = crossbeam_channel::bounded::<()>(1);
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (flush_tx, flush_rx) = crossbeam_channel::bounded::<FlushAck>(32);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
 
@@ -1179,7 +1313,7 @@ impl OTLPHandler {
             };
 
             loop {
-                if matches!(flush_rx.try_recv(), Ok(())) {
+                while let Ok(ack) = flush_rx.try_recv() {
                     while let Ok(rec) = r.try_recv() {
                         buffer.push(rec);
                         if buffer.len() >= batch_size {
@@ -1188,7 +1322,9 @@ impl OTLPHandler {
                     }
                     send(&mut buffer);
                     last_flush = std::time::Instant::now();
-                    let _ = done_tx.try_send(());
+                    if let Some(ack_tx) = ack {
+                        let _ = ack_tx.try_send(());
+                    }
                 }
 
                 if shutdown_clone.load(Ordering::Relaxed) {
@@ -1199,7 +1335,11 @@ impl OTLPHandler {
                         }
                     }
                     send(&mut buffer);
-                    let _ = done_tx.try_send(());
+                    while let Ok(ack) = flush_rx.try_recv() {
+                        if let Some(ack_tx) = ack {
+                            let _ = ack_tx.try_send(());
+                        }
+                    }
                     break;
                 }
 
@@ -1225,7 +1365,11 @@ impl OTLPHandler {
                             }
                         }
                         send(&mut buffer);
-                        let _ = done_tx.try_send(());
+                        while let Ok(ack) = flush_rx.try_recv() {
+                            if let Some(ack_tx) = ack {
+                                let _ = ack_tx.try_send(());
+                            }
+                        }
                         break;
                     }
                 }
@@ -1236,13 +1380,12 @@ impl OTLPHandler {
             sender: s,
             drop_rx,
             flush_signal: flush_tx,
-            flush_done: done_rx,
             level: AtomicI64::new(10),
             shutdown,
             stopped: AtomicBool::new(false),
             overflow: config.overflow,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
-            join_handle: Mutex::new(Some(handle)),
+            join_handle: parking_lot::Mutex::new(Some(handle)),
             emitted: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             sink_acknowledged,
@@ -1259,9 +1402,13 @@ impl OTLPHandler {
             }
             OverflowStrategy::DropOldest => {
                 let mut record = record;
-                loop {
+                let mut sent = false;
+                for _ in 0..MAX_DROP_OLDEST_RETRIES {
                     match self.sender.try_send(record) {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
                         Err(crossbeam_channel::TrySendError::Full(returned)) => {
                             if self.drop_rx.try_recv().is_ok() {
                                 self.queue_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1269,10 +1416,12 @@ impl OTLPHandler {
                             record = returned;
                         }
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                            self.queue_dropped.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                     }
+                }
+                if !sent {
+                    self.queue_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             OverflowStrategy::Block => {
@@ -1317,50 +1466,96 @@ impl OTLPHandler {
         let batch = std::mem::take(buffer);
         let batch_len = batch.len() as u64;
 
+        let json_to_otlp_any = |val: &Value| -> AnyValue {
+            let v = match val {
+                Value::String(s) => any_value::Value::StringValue(s.clone()),
+                Value::Bool(b) => any_value::Value::BoolValue(*b),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        any_value::Value::IntValue(i)
+                    } else if let Some(f) = n.as_f64() {
+                        any_value::Value::DoubleValue(f)
+                    } else {
+                        any_value::Value::StringValue(n.to_string())
+                    }
+                }
+                Value::Null => any_value::Value::StringValue(String::new()),
+                other => any_value::Value::StringValue(other.to_string()),
+            };
+            AnyValue { value: Some(v) }
+        };
+
         let log_records: Vec<OtlpLogRecord> = batch
             .iter()
             .map(|rec| {
+                let formatted_body = rec.get_message().unwrap_or_else(|_| rec.msg.clone());
+                let mut attributes = vec![
+                    KeyValue {
+                        key: "logger.name".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(rec.name.clone())),
+                        }),
+                    },
+                    KeyValue {
+                        key: "code.filepath".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(rec.pathname.clone())),
+                        }),
+                    },
+                    KeyValue {
+                        key: "code.lineno".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::IntValue(rec.lineno as i64)),
+                        }),
+                    },
+                    KeyValue {
+                        key: "code.function".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(rec.func_name.clone())),
+                        }),
+                    },
+                ];
+                if let Some(ref exc_text) = rec.exc_text {
+                    attributes.push(KeyValue {
+                        key: "exception.stacktrace".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(exc_text.clone())),
+                        }),
+                    });
+                }
+                if let Some(ref stack_info) = rec.stack_info {
+                    attributes.push(KeyValue {
+                        key: "code.stacktrace".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(stack_info.clone())),
+                        }),
+                    });
+                }
+                if let Some(ref extra) = rec.extra {
+                    for (k, v) in extra {
+                        attributes.push(KeyValue {
+                            key: k.clone(),
+                            value: Some(json_to_otlp_any(v)),
+                        });
+                    }
+                }
                 OtlpLogRecord {
                     time_unix_nano: (rec.created * 1_000_000_000.0) as u64,
                     observed_time_unix_nano: (rec.created * 1_000_000_000.0) as u64,
                     severity_number: match rec.levelno {
-                        10 => 5,  // DEBUG
-                        20 => 9,  // INFO
-                        30 => 13, // WARN
-                        40 => 17, // ERROR
-                        50 => 21, // FATAL
+                        l if l >= 50 => 21, // FATAL
+                        l if l >= 40 => 17, // ERROR
+                        l if l >= 30 => 13, // WARN
+                        l if l >= 20 => 9,  // INFO
+                        l if l >= 10 => 5,  // DEBUG
+                        l if l > 0 => 1,    // TRACE
                         _ => 0,
                     },
                     severity_text: rec.levelname.clone(),
                     body: Some(AnyValue {
-                        value: Some(any_value::Value::StringValue(rec.msg.clone())),
+                        value: Some(any_value::Value::StringValue(formatted_body)),
                     }),
-                    attributes: vec![
-                        KeyValue {
-                            key: "logger.name".to_string(),
-                            value: Some(AnyValue {
-                                value: Some(any_value::Value::StringValue(rec.name.clone())),
-                            }),
-                        },
-                        KeyValue {
-                            key: "code.filepath".to_string(),
-                            value: Some(AnyValue {
-                                value: Some(any_value::Value::StringValue(rec.pathname.clone())),
-                            }),
-                        },
-                        KeyValue {
-                            key: "code.lineno".to_string(),
-                            value: Some(AnyValue {
-                                value: Some(any_value::Value::IntValue(rec.lineno as i64)),
-                            }),
-                        },
-                        KeyValue {
-                            key: "code.function".to_string(),
-                            value: Some(AnyValue {
-                                value: Some(any_value::Value::StringValue(rec.func_name.clone())),
-                            }),
-                        },
-                    ],
+                    attributes,
                     ..Default::default()
                 }
             })
@@ -1398,20 +1593,32 @@ impl OTLPHandler {
             }
             Err(e) => {
                 delivery_failed.fetch_add(batch_len, Ordering::Relaxed);
+                let err_msg = e.to_string();
                 if let Some(ref cb) = error_callback {
                     Python::attach(|py| {
-                        if let Err(error) = cb.call1(py, (e.to_string(),)) {
+                        if let Err(error) = cb.call1(py, (err_msg.clone(),)) {
                             error.write_unraisable(py, Some(cb.bind(py)));
                         }
                     });
+                } else {
+                    report_error(&format!("OTLPHandler delivery failed: {err_msg}"));
                 }
             }
         }
     }
 
     pub fn flush(&self) {
-        let _ = self.flush_signal.try_send(());
-        let _ = self.flush_done.recv_timeout(self.flush_timeout);
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded::<()>(1);
+        if self
+            .flush_signal
+            .send_timeout(Some(ack_tx), self.flush_timeout)
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(self.flush_timeout);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -1419,8 +1626,8 @@ impl OTLPHandler {
             return;
         }
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.flush_signal.try_send(());
-        if let Some(handle) = self.join_handle.lock().unwrap().take() {
+        let _ = self.flush_signal.try_send(None);
+        if let Some(handle) = self.join_handle.lock().take() {
             let _ = handle.join();
         }
     }
@@ -1466,7 +1673,7 @@ impl Drop for OTLPHandler {
         // See HTTPHandler::drop — never join under the GIL; signal + channel disconnect
         // terminate the worker, explicit shutdown() (via py.detach) joins.
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.flush_signal.try_send(());
+        let _ = self.flush_signal.try_send(None);
     }
 }
 

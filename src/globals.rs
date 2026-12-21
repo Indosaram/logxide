@@ -4,12 +4,13 @@
 //! and module-level utility functions.
 
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 
@@ -27,7 +28,11 @@ use crate::py_logger::PyLogger;
 pub static HANDLERS: Lazy<ArcSwap<Vec<Arc<dyn Handler + Send + Sync>>>> =
     Lazy::new(|| ArcSwap::from_pointee(Vec::new()));
 
-/// Root py_dispatch list: text-sink wrappers + foreign Python handlers attached to root.
+/// Root wrapper entries: public Python wrappers backed by a Rust `_inner` arc,
+/// allowing per-record `DispatchMode::Python` fallback on root handlers too.
+pub static GLOBAL_RUST_WRAPPERS: Lazy<Mutex<Vec<RustEntry>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Root py_dispatch list: foreign Python handlers attached to root.
 pub static GLOBAL_PY_HANDLERS: Lazy<Mutex<Vec<PyEntry>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// Root lifecycle list: all rust-backed arcs attached to root (incl. text-sink `_inner`)
@@ -132,7 +137,7 @@ pub fn get_logger(
 ) -> PyResult<PyLogger> {
     let logger_name = name.unwrap_or("root");
 
-    let mut alive = PY_LOGGER_KEEP_ALIVE.lock().unwrap();
+    let mut alive = PY_LOGGER_KEEP_ALIVE.lock();
     if let Some(p) = alive.get(logger_name) {
         return Ok(p.bind(py).get().clone());
     }
@@ -150,7 +155,6 @@ pub fn get_logger(
 
     ROUTING_LOGGERS
         .lock()
-        .unwrap()
         .insert(logger_name.to_string(), pylogger.clone());
     let p = Py::new(py, pylogger)?;
     alive.insert(logger_name.to_string(), p.clone_ref(py));
@@ -168,7 +172,7 @@ pub fn basicConfig(_py: Python, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult
 pub fn flush(py: Python) -> PyResult<()> {
     let mut handlers: Vec<Arc<dyn Handler + Send + Sync>> =
         HANDLERS.load().iter().cloned().collect();
-    handlers.extend(GLOBAL_LIFECYCLE.lock().unwrap().iter().cloned());
+    handlers.extend(GLOBAL_LIFECYCLE.lock().iter().cloned());
     py.detach(|| {
         for h in handlers.iter() {
             h.flush();
@@ -196,14 +200,18 @@ pub fn set_thread_name(_py: Python, name: String) -> PyResult<()> {
 #[pyfunction]
 #[pyo3(signature = (url, headers=None, capacity=None, batch_size=None, flush_interval=None, level=None))]
 pub fn register_http_handler(
-    _py: Python,
+    py: Python,
     url: String,
     headers: Option<HashMap<String, String>>,
     capacity: Option<usize>,
     batch_size: Option<usize>,
     flush_interval: Option<u64>,
-    level: Option<i64>,
+    level: Option<&Bound<PyAny>>,
 ) -> PyResult<()> {
+    let log_level = match level {
+        Some(lvl) => crate::py_logger::check_level(py, lvl)?,
+        None => 20,
+    };
     let h = Arc::new(HTTPHandler::new(
         url,
         headers.unwrap_or_default(),
@@ -212,15 +220,14 @@ pub fn register_http_handler(
         flush_interval.unwrap_or(30),
         OverflowStrategy::DropOldest,
     ));
-    h.set_level(level.unwrap_or(20));
+    h.set_level(log_level);
     push_handler(h);
     Ok(())
 }
 
 #[pyfunction]
 pub fn clear_handlers(py: Python) -> PyResult<()> {
-    let mut arcs: Vec<Arc<dyn Handler + Send + Sync>> =
-        GLOBAL_LIFECYCLE.lock().unwrap().drain(..).collect();
+    let mut arcs: Vec<Arc<dyn Handler + Send + Sync>> = GLOBAL_LIFECYCLE.lock().drain(..).collect();
     arcs.extend(HANDLERS.load().iter().cloned());
     py.detach(|| {
         for arc in arcs.iter() {
@@ -228,22 +235,26 @@ pub fn clear_handlers(py: Python) -> PyResult<()> {
         }
     });
     HANDLERS.store(Arc::new(Vec::new()));
-    GLOBAL_PY_HANDLERS.lock().unwrap().clear();
+    GLOBAL_RUST_WRAPPERS.lock().clear();
+    GLOBAL_PY_HANDLERS.lock().clear();
     Ok(())
 }
 
 #[pyfunction(name = "register_file_handler")]
 #[pyo3(signature = (filename, level=None, format=None, datefmt=None))]
 pub fn register_file_handler(
-    _py: Python,
+    py: Python,
     filename: String,
-    level: Option<i64>,
+    level: Option<&Bound<PyAny>>,
     format: Option<String>,
     datefmt: Option<String>,
 ) -> PyResult<()> {
     use pyo3::exceptions::PyValueError;
 
-    let log_level = level.unwrap_or(10);
+    let log_level = match level {
+        Some(lvl) => crate::py_logger::check_level(py, lvl)?,
+        None => 10,
+    };
 
     let handler = FileHandler::new(filename)
         .map_err(|e| PyValueError::new_err(format!("Failed to create file handler: {e}")))?;
@@ -267,13 +278,16 @@ pub fn register_file_handler(
 #[pyfunction(name = "register_rotating_file_handler")]
 #[pyo3(signature = (filename, max_bytes=None, backup_count=None, level=None))]
 pub fn register_rotating_file_handler(
-    _py: Python,
+    py: Python,
     filename: String,
     max_bytes: Option<u64>,
     backup_count: Option<u32>,
-    level: Option<i64>,
+    level: Option<&Bound<PyAny>>,
 ) -> PyResult<()> {
-    let log_level = level.unwrap_or(10);
+    let log_level = match level {
+        Some(lvl) => crate::py_logger::check_level(py, lvl)?,
+        None => 10,
+    };
 
     let handler = RotatingFileHandler::new(
         filename,
@@ -290,15 +304,18 @@ pub fn register_rotating_file_handler(
 #[pyfunction(name = "register_stream_handler")]
 #[pyo3(signature = (stream=None, level=None, format=None, datefmt=None))]
 pub fn register_stream_handler(
-    _py: Python,
+    py: Python,
     stream: Option<&Bound<PyAny>>,
-    level: Option<i64>,
+    level: Option<&Bound<PyAny>>,
     format: Option<String>,
     datefmt: Option<String>,
 ) -> PyResult<()> {
     use pyo3::exceptions::PyValueError;
 
-    let log_level = level.unwrap_or(10);
+    let log_level = match level {
+        Some(lvl) => crate::py_logger::check_level(py, lvl)?,
+        None => 10,
+    };
 
     // Create formatter if format string is provided
     let formatter: Option<Arc<dyn crate::formatter::Formatter + Send + Sync>> = format.map(|fmt| {
@@ -410,17 +427,23 @@ fn register_rust_entry(
 ) {
     let id = arc_id(&arc);
     if is_root {
-        // Root handlers live in the global HANDLERS list (Arc only). Text-sink wrappers
-        // attached to root therefore dispatch natively (no per-entry wrapper is kept).
-        push_handler(arc.clone());
-        GLOBAL_LIFECYCLE.lock().unwrap().push(arc);
+        if wrapper.is_some() {
+            GLOBAL_RUST_WRAPPERS.lock().push(RustEntry {
+                arc: arc.clone(),
+                id,
+                wrapper,
+            });
+        } else {
+            push_handler(arc.clone());
+        }
+        GLOBAL_LIFECYCLE.lock().push(arc);
     } else {
-        rust_dispatch.lock().unwrap().push(RustEntry {
+        rust_dispatch.lock().push(RustEntry {
             arc: arc.clone(),
             id,
             wrapper,
         });
-        lifecycle.lock().unwrap().push(arc);
+        lifecycle.lock().push(arc);
     }
 }
 
@@ -470,9 +493,9 @@ pub fn add_handler_to_registry(
         needs_caller,
     };
     if is_root {
-        GLOBAL_PY_HANDLERS.lock().unwrap().push(entry);
+        GLOBAL_PY_HANDLERS.lock().push(entry);
     } else {
-        py_dispatch.lock().unwrap().push(entry);
+        py_dispatch.lock().push(entry);
     }
     Ok(true)
 }
@@ -494,23 +517,39 @@ pub fn remove_handler_from_registry(
     let arc_identity = arc.as_ref().map(arc_id);
 
     if is_root {
+        let mut removed_ids: Vec<HandlerId> = Vec::new();
         if let Some(aid) = arc_identity {
             let current = HANDLERS.load();
             let mut kept: Vec<Arc<dyn Handler + Send + Sync>> = Vec::new();
             for h in current.iter() {
                 if arc_id(h) == aid {
                     h.shutdown();
+                    removed_ids.push(aid);
                 } else {
                     kept.push(h.clone());
                 }
             }
             HANDLERS.store(Arc::new(kept));
+        }
+        GLOBAL_RUST_WRAPPERS.lock().retain(|e| {
+            let hit = arc_identity == Some(e.id)
+                || e.wrapper
+                    .as_ref()
+                    .is_some_and(|w| w.as_ptr() as usize == py_id);
+            if hit {
+                e.arc.shutdown();
+                removed_ids.push(e.id);
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_ids.is_empty() {
             GLOBAL_LIFECYCLE
                 .lock()
-                .unwrap()
-                .retain(|h| arc_id(h) != aid);
+                .retain(|h| !removed_ids.contains(&arc_id(h)));
         }
-        GLOBAL_PY_HANDLERS.lock().unwrap().retain(|e| {
+        GLOBAL_PY_HANDLERS.lock().retain(|e| {
             if e.id == py_id {
                 if e.needs_caller {
                     decrement_caller_info();
@@ -522,7 +561,7 @@ pub fn remove_handler_from_registry(
         });
     } else {
         let mut removed_ids: Vec<HandlerId> = Vec::new();
-        rust_dispatch.lock().unwrap().retain(|e| {
+        rust_dispatch.lock().retain(|e| {
             let hit = arc_identity == Some(e.id)
                 || e.wrapper
                     .as_ref()
@@ -538,10 +577,9 @@ pub fn remove_handler_from_registry(
         if !removed_ids.is_empty() {
             lifecycle
                 .lock()
-                .unwrap()
                 .retain(|h| !removed_ids.contains(&arc_id(h)));
         }
-        py_dispatch.lock().unwrap().retain(|e| {
+        py_dispatch.lock().retain(|e| {
             if e.id == py_id {
                 if e.needs_caller {
                     decrement_caller_info();

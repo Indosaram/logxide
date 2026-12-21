@@ -2,7 +2,6 @@
 
 use pyo3::prelude::*;
 
-mod config;
 pub mod core;
 mod fast_logger;
 mod filter;

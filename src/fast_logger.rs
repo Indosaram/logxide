@@ -125,14 +125,18 @@ impl FastLoggerManager {
             }
         }
 
-        let logger = Arc::new(FastLogger::new(name));
-        // Initialize with parent's effective level
-        logger
-            .effective_level
-            .store(parent_level, Ordering::Relaxed);
-
-        self.loggers.insert(name.to_string(), logger.clone());
-        logger
+        // Atomic entry insertion avoids TOCTOU races under concurrent first-access.
+        self.loggers
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                let logger = Arc::new(FastLogger::new(name));
+                logger
+                    .effective_level
+                    .store(parent_level, Ordering::Relaxed);
+                logger
+            })
+            .value()
+            .clone()
     }
 
     #[allow(dead_code)]

@@ -7,11 +7,11 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use pyo3::IntoPyObjectExt;
@@ -382,6 +382,91 @@ impl LogRecord {
             }
         }
         Ok(dict.into_any().unbind())
+    }
+
+    fn __getitem__(&self, py: Python, name: &str) -> PyResult<Py<PyAny>> {
+        match name {
+            "name" => self.name.clone().into_py_any(py),
+            "levelno" => self.levelno.into_py_any(py),
+            "levelname" => self.levelname.clone().into_py_any(py),
+            "pathname" => self.pathname.clone().into_py_any(py),
+            "filename" => self.filename.clone().into_py_any(py),
+            "module" => self.module.clone().into_py_any(py),
+            "lineno" => self.lineno.into_py_any(py),
+            "func_name" | "funcName" => self.func_name.clone().into_py_any(py),
+            "created" => self.created.into_py_any(py),
+            "msecs" => self.msecs.into_py_any(py),
+            "relative_created" | "relativeCreated" => self.relative_created.into_py_any(py),
+            "thread" => self.thread.into_py_any(py),
+            "thread_name" | "threadName" => self.thread_name.clone().into_py_any(py),
+            "process_name" | "processName" => self.process_name.clone().into_py_any(py),
+            "process" => self.process.into_py_any(py),
+            "msg" => self.msg.clone().into_py_any(py),
+            "message" => self.getMessage(py)?.into_py_any(py),
+            "args" => self.args(py),
+            "exc_info" => self.exc_info.clone().into_py_any(py),
+            "exc_text" => self.exc_text.clone().into_py_any(py),
+            "stack_info" => self.stack_info.clone().into_py_any(py),
+            "task_name" => self.task_name.clone().into_py_any(py),
+            _ => {
+                if let Some(ref extra) = self.extra {
+                    if let Some(value) = extra.get(name) {
+                        return json_value_to_py_as_list(py, value);
+                    }
+                }
+                Err(pyo3::exceptions::PyKeyError::new_err(name.to_string()))
+            }
+        }
+    }
+
+    fn __setitem__(&mut self, py: Python, name: &str, value: Py<PyAny>) -> PyResult<()> {
+        self.__setattr__(py, name, value)
+    }
+
+    fn __contains__(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "name"
+                | "levelno"
+                | "levelname"
+                | "pathname"
+                | "filename"
+                | "module"
+                | "lineno"
+                | "func_name"
+                | "funcName"
+                | "created"
+                | "msecs"
+                | "relative_created"
+                | "relativeCreated"
+                | "thread"
+                | "thread_name"
+                | "threadName"
+                | "process_name"
+                | "processName"
+                | "process"
+                | "msg"
+                | "message"
+                | "args"
+                | "exc_info"
+                | "exc_text"
+                | "stack_info"
+                | "task_name"
+        ) || self
+            .extra
+            .as_ref()
+            .is_some_and(|extra| extra.contains_key(name))
+    }
+
+    #[pyo3(signature = (name, default=None))]
+    fn get(&self, py: Python, name: &str, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(py, name) {
+            Ok(v) => Ok(v),
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyKeyError>(py) => {
+                Ok(default.unwrap_or_else(|| py.None()))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -844,7 +929,7 @@ impl Logger {
             return self.level;
         }
         if let Some(ref parent) = self.parent {
-            return parent.lock().unwrap().get_effective_level();
+            return parent.lock().get_effective_level();
         }
         30
     }
@@ -893,7 +978,7 @@ impl Logger {
         }
         if self.propagate {
             if let Some(ref parent) = self.parent {
-                parent.lock().unwrap().handle(record);
+                parent.lock().handle(record);
             }
         }
     }
@@ -921,7 +1006,7 @@ impl LoggerManager {
 
     pub fn get_logger(&self, name: &str) -> Arc<Mutex<Logger>> {
         {
-            let loggers = self.loggers.lock().unwrap();
+            let loggers = self.loggers.lock();
             if let Some(logger) = loggers.get(name) {
                 return logger.clone();
             }
@@ -934,11 +1019,13 @@ impl LoggerManager {
         };
         let logger = Arc::new(Mutex::new(Logger::new(name)));
         if let Some(parent) = parent_logger {
-            logger.lock().unwrap().parent = Some(parent);
+            logger.lock().parent = Some(parent);
         }
-        let mut loggers = self.loggers.lock().unwrap();
-        loggers.insert(name.to_string(), logger.clone());
-        logger
+        let mut loggers = self.loggers.lock();
+        loggers
+            .entry(name.to_string())
+            .or_insert_with(|| logger)
+            .clone()
     }
 
     pub fn get_root_logger(&self) -> Arc<Mutex<Logger>> {

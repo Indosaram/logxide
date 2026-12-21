@@ -223,6 +223,25 @@ impl PyStreamHandler {
         Ok(())
     }
 
+    fn flush(&self, py: Python) -> PyResult<()> {
+        py.detach(|| self.inner.flush());
+        Ok(())
+    }
+
+    fn shutdown(&self, py: Python) -> PyResult<()> {
+        py.detach(|| self.inner.shutdown());
+        Ok(())
+    }
+
+    #[pyo3(name = "get_metrics")]
+    fn get_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (emitted, queue_dropped) = self.inner.metrics_snapshot();
+        let dict = PyDict::new(py);
+        dict.set_item("emitted", emitted)?;
+        dict.set_item("queue_dropped", queue_dropped)?;
+        Ok(dict)
+    }
+
     /// Set an error callback function.
     #[pyo3(name = "setErrorCallback")]
     fn set_error_callback(&self, py: Python, callback: Option<Py<PyAny>>) -> PyResult<()> {

@@ -2,18 +2,19 @@
 
 #![allow(non_snake_case)]
 
+use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 use pyo3::IntoPyObjectExt;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::core::{create_log_record_with_extra, LogRecord, Logger};
 use crate::fast_logger::FastLogger;
 use crate::globals::{
     add_handler_to_registry, remove_handler_from_registry, PyEntry, RustEntry, GLOBAL_PY_HANDLERS,
-    HANDLERS,
+    GLOBAL_RUST_WRAPPERS, HANDLERS,
 };
 use crate::handler::{DispatchMode, Handler};
 
@@ -88,9 +89,16 @@ pub fn py_to_json_value(obj: &Bound<PyAny>) -> Value {
             Value::Null
         }
     } else if let Ok(py_float) = obj.cast::<pyo3::types::PyFloat>() {
-        serde_json::Number::from_f64(py_float.value())
-            .map(Value::Number)
-            .unwrap_or(Value::Null)
+        let f = py_float.value();
+        if let Some(n) = serde_json::Number::from_f64(f) {
+            Value::Number(n)
+        } else if f.is_nan() {
+            Value::String("nan".to_string())
+        } else if f.is_sign_positive() {
+            Value::String("inf".to_string())
+        } else {
+            Value::String("-inf".to_string())
+        }
     } else if obj.is_instance_of::<pyo3::types::PyString>() {
         if let Ok(s) = obj.str() {
             Value::String(s.to_string())
@@ -464,10 +472,16 @@ impl PyLogger {
     /// Uses a cached Python helper that returns (filename, funcName, lineno) in one call,
     /// roughly halving the number of cross-language attribute lookups vs walking the frame
     /// from Rust.
-    fn populate_caller_info(py: Python, record: &mut LogRecord) {
+    fn populate_caller_info(py: Python, record: &mut LogRecord, kwargs: Option<&Bound<PyDict>>) {
         if !crate::globals::CALLER_INFO_REQUIRED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+
+        let stacklevel: usize = kwargs
+            .and_then(|d| d.get_item("stacklevel").ok().flatten())
+            .and_then(|v| v.extract::<isize>().ok())
+            .map(|n| n.max(1) as usize)
+            .unwrap_or(1);
 
         static HELPER: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
         let helper = match HELPER.get() {
@@ -481,7 +495,7 @@ impl PyLogger {
             },
         };
 
-        let Ok(result) = helper.call0(py) else {
+        let Ok(result) = helper.call1(py, (stacklevel,)) else {
             return;
         };
         let Ok((path, func_name, lineno)) = result.extract::<(String, String, u32)>(py) else {
@@ -556,7 +570,7 @@ impl PyLogger {
     fn route(&self) -> (Vec<PyLogger>, bool) {
         let mut route = vec![self.clone()];
         let mut name = self.fast_logger.name.to_string();
-        while *route.last().unwrap().propagate.lock().unwrap() {
+        while *route.last().unwrap().propagate.lock() {
             if name == "root" {
                 return (route, true);
             }
@@ -564,11 +578,7 @@ impl PyLogger {
                 .rsplit_once('.')
                 .map_or("root", |(parent, _)| parent)
                 .to_string();
-            let ancestor = crate::globals::ROUTING_LOGGERS
-                .lock()
-                .unwrap()
-                .get(&name)
-                .cloned();
+            let ancestor = crate::globals::ROUTING_LOGGERS.lock().get(&name).cloned();
             if let Some(ancestor) = ancestor {
                 route.push(ancestor);
             } else if name == "root" {
@@ -585,7 +595,15 @@ impl PyLogger {
             let mut arcs = Vec::new();
             let mut all_native = true;
             for logger in &route {
-                for e in logger.rust_dispatch.lock().unwrap().iter() {
+                for e in logger.rust_dispatch.lock().iter() {
+                    if e.wrapper.is_some() && e.arc.dispatch_mode() == DispatchMode::Python {
+                        all_native = false;
+                    }
+                    arcs.push(e.arc.clone());
+                }
+            }
+            if dispatch_global {
+                for e in GLOBAL_RUST_WRAPPERS.lock().iter() {
                     if e.wrapper.is_some() && e.arc.dispatch_mode() == DispatchMode::Python {
                         all_native = false;
                     }
@@ -596,24 +614,14 @@ impl PyLogger {
         };
         let py_dispatch_empty = route
             .iter()
-            .all(|logger| logger.py_dispatch.lock().unwrap().is_empty());
+            .all(|logger| logger.py_dispatch.lock().is_empty());
         (rust_arcs, dispatch_global, py_dispatch_empty, all_native)
     }
 
-    /// Route a fully-built record. When no Python code needs to run during dispatch
-    /// (no filters, no Python-dispatch handlers, every rust entry native), the Rust handler
-    /// emit runs with the GIL released so producers scale across threads (§4). Otherwise
-    /// fall back to the fully-attached emit_record path (filters may mutate the record;
-    /// Python-mode text-sink wrappers + py_dispatch handlers need a py_record).
-    ///
-    /// Common %-args specifiers (%s, %d/%i/%u, %x/%X, %%, width/alignment/zero-padding, and
-    /// %(key)s/%(key)d mappings) format in pure Rust inside `LogRecord::write_message_into`
-    /// without re-acquiring the GIL (P1-3). Only non-trivial specifiers (e.g. %.2f, %r,
-    /// container %s) or malformed format/type errors fall back to `Python::attach` + `__mod__`.
     fn dispatch(&self, py: Python, record: LogRecord, exc_info_py: Option<Py<PyAny>>) {
-        let has_filters = !self.filters.lock().unwrap().is_empty();
+        let has_filters = !self.filters.lock().is_empty();
         let (rust_arcs, dispatch_global, py_dispatch_empty, all_native) = self.dispatch_snapshot();
-        let global_py_nonempty = !GLOBAL_PY_HANDLERS.lock().unwrap().is_empty();
+        let global_py_nonempty = !GLOBAL_PY_HANDLERS.lock().is_empty();
 
         let eligible = !has_filters
             && py_dispatch_empty
@@ -639,75 +647,73 @@ impl PyLogger {
             );
         });
     }
+
+    fn log_inner(
+        &self,
+        py: Python,
+        level: i64,
+        msg: Py<PyAny>,
+        args: &Bound<PyAny>,
+        kwargs: Option<&Bound<PyDict>>,
+        default_exc_info: bool,
+    ) -> PyResult<()> {
+        if !self.fast_logger.is_enabled_for(level) {
+            return Ok(());
+        }
+        let extra_fields = self.extract_extra_fields(kwargs);
+        let msg_str = coerce_msg_to_string(msg.bind(py))?;
+        let serialized_args = self.serialize_args(py, args);
+        let mut record = create_log_record_with_extra(
+            self.fast_logger.name.to_string(),
+            level,
+            msg_str,
+            extra_fields,
+        );
+        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
+        PyLogger::populate_caller_info(py, &mut record, kwargs);
+        record.args = serialized_args;
+        record.exc_text = self.extract_exc_info_text(py, kwargs, default_exc_info);
+        let exc_info_py = self.extract_exc_info_raw(py, kwargs, default_exc_info);
+        self.dispatch(py, record, exc_info_py);
+        Ok(())
+    }
 }
 
 #[pymethods]
 impl PyLogger {
     fn emit_record(&self, mut record: LogRecord, exc_info_py: Option<Py<PyAny>>) {
-        // Filters can modify the record (especially record.msg) and return False to suppress.
+        // Filters can modify the record (both attribute-style stdlib logging.Filter and
+        // legacy dict-style record['msg'] / record.get(...)) and return False to suppress.
         // Only enter the GIL when filters are actually present.
-        let has_filters = !self.filters.lock().unwrap().is_empty();
+        let has_filters = !self.filters.lock().is_empty();
         if has_filters {
             let should_emit = Python::attach(|py| {
                 let filters: Vec<Py<PyAny>> = {
-                    let lock = self.filters.lock().unwrap();
+                    let lock = self.filters.lock();
                     lock.iter().map(|f| f.clone_ref(py)).collect()
+                };
+                let Ok(py_log_record) = Py::new(py, record.clone()) else {
+                    return true;
                 };
                 for filter_obj in filters.iter() {
                     let filter_bound = filter_obj.bind(py);
-
-                    let result = if let Ok(filter_method) = filter_bound.getattr("filter") {
-                        let py_record = pyo3::types::PyDict::new(py);
-                        let _ = py_record.set_item("name", &record.name);
-                        let _ = py_record.set_item("levelno", record.levelno);
-                        let _ = py_record.set_item("levelname", &record.levelname);
-                        let _ = py_record.set_item("msg", &record.msg);
-                        let _ = py_record.set_item("pathname", &record.pathname);
-                        let _ = py_record.set_item("lineno", record.lineno);
-                        let _ = py_record.set_item("func_name", &record.func_name);
-
-                        let call_result = filter_method.call1((&py_record,));
-
-                        if let Ok(Some(new_msg)) = py_record.get_item("msg") {
-                            if let Ok(msg_str) = new_msg.extract::<String>() {
-                                record.msg = msg_str;
-                            }
-                        }
-
-                        match call_result {
-                            Ok(res) => res.is_truthy().unwrap_or(true),
-                            Err(_) => true,
-                        }
+                    let call_result = if let Ok(filter_method) = filter_bound.getattr("filter") {
+                        Some(filter_method.call1((&py_log_record,)))
                     } else if filter_bound.is_callable() {
-                        let py_record = pyo3::types::PyDict::new(py);
-                        let _ = py_record.set_item("name", &record.name);
-                        let _ = py_record.set_item("levelno", record.levelno);
-                        let _ = py_record.set_item("levelname", &record.levelname);
-                        let _ = py_record.set_item("msg", &record.msg);
-                        let _ = py_record.set_item("pathname", &record.pathname);
-                        let _ = py_record.set_item("lineno", record.lineno);
-                        let _ = py_record.set_item("func_name", &record.func_name);
-
-                        let call_result = filter_bound.call1((&py_record,));
-
-                        if let Ok(Some(new_msg)) = py_record.get_item("msg") {
-                            if let Ok(msg_str) = new_msg.extract::<String>() {
-                                record.msg = msg_str;
-                            }
-                        }
-
-                        match call_result {
-                            Ok(res) => res.is_truthy().unwrap_or(true),
-                            Err(_) => true,
-                        }
+                        Some(filter_bound.call1((&py_log_record,)))
                     } else {
-                        true
+                        None
                     };
-
-                    if !result {
+                    let allowed = match call_result {
+                        Some(Ok(res)) => res.is_truthy().unwrap_or(true),
+                        Some(Err(_)) => true,
+                        None => true,
+                    };
+                    if !allowed {
                         return false;
                     }
                 }
+                record = py_log_record.borrow(py).clone();
                 true
             });
 
@@ -716,16 +722,27 @@ impl PyLogger {
             }
         }
 
-        // Propagation-gated dispatch. Each rust_dispatch entry emits natively unless it is
-        // a text-sink wrapper flipped to Python mode (custom Formatter / {,$ style / handler
-        // filter), in which case its wrapper.handle() runs once in the Python half below.
+        // Propagation-gated dispatch. Each rust_dispatch / GLOBAL_RUST_WRAPPERS entry emits
+        // natively unless it is a text-sink wrapper flipped to Python mode (custom Formatter
+        // / {,$ style / handler filter), in which case its wrapper.handle() runs once in the
+        // Python half below.
         let (native_arcs, python_wrappers, dispatch_global, py_dispatch_empty) = {
             let (route, dispatch_global) = self.route();
             let mut native_arcs: Vec<Arc<dyn Handler + Send + Sync>> = Vec::new();
             let mut python_wrappers: Vec<Py<PyAny>> = Vec::new();
             Python::attach(|py| {
                 for logger in &route {
-                    for e in logger.rust_dispatch.lock().unwrap().iter() {
+                    for e in logger.rust_dispatch.lock().iter() {
+                        match &e.wrapper {
+                            Some(w) if e.arc.dispatch_mode() == DispatchMode::Python => {
+                                python_wrappers.push(w.clone_ref(py));
+                            }
+                            _ => native_arcs.push(e.arc.clone()),
+                        }
+                    }
+                }
+                if dispatch_global {
+                    for e in GLOBAL_RUST_WRAPPERS.lock().iter() {
                         match &e.wrapper {
                             Some(w) if e.arc.dispatch_mode() == DispatchMode::Python => {
                                 python_wrappers.push(w.clone_ref(py));
@@ -737,7 +754,7 @@ impl PyLogger {
             });
             let py_dispatch_empty = route
                 .iter()
-                .all(|logger| logger.py_dispatch.lock().unwrap().is_empty());
+                .all(|logger| logger.py_dispatch.lock().is_empty());
             (
                 native_arcs,
                 python_wrappers,
@@ -756,7 +773,7 @@ impl PyLogger {
             }
         }
 
-        let global_py_nonempty = !GLOBAL_PY_HANDLERS.lock().unwrap().is_empty();
+        let global_py_nonempty = !GLOBAL_PY_HANDLERS.lock().is_empty();
         let need_py = !python_wrappers.is_empty()
             || !py_dispatch_empty
             || (dispatch_global && global_py_nonempty);
@@ -773,7 +790,6 @@ impl PyLogger {
                         logger
                             .py_dispatch
                             .lock()
-                            .unwrap()
                             .iter()
                             .map(|e| e.obj.clone_ref(py))
                             .collect::<Vec<_>>()
@@ -825,7 +841,47 @@ impl PyLogger {
                     .setattr("funcName", record.func_name.as_str());
             }
 
-            // Python-mode text-sink wrappers (local): one handle() each.
+            if let Some(ref extra) = record.extra {
+                const RESERVED: &[&str] = &[
+                    "name",
+                    "msg",
+                    "args",
+                    "levelname",
+                    "levelno",
+                    "pathname",
+                    "filename",
+                    "module",
+                    "exc_info",
+                    "exc_text",
+                    "stack_info",
+                    "lineno",
+                    "funcName",
+                    "func_name",
+                    "created",
+                    "msecs",
+                    "relativeCreated",
+                    "relative_created",
+                    "thread",
+                    "threadName",
+                    "thread_name",
+                    "processName",
+                    "process_name",
+                    "process",
+                    "message",
+                    "asctime",
+                ];
+                let py_rec_bound = py_record.bind(py);
+                for (k, v) in extra {
+                    if RESERVED.contains(&k.as_str()) {
+                        continue;
+                    }
+                    if let Ok(py_val) = crate::core::json_value_to_py_as_list(py, v) {
+                        let _ = py_rec_bound.setattr(k.as_str(), py_val);
+                    }
+                }
+            }
+
+            // Python-mode text-sink wrappers (local + root): one handle() each.
             for wrapper in python_wrappers.iter() {
                 if record.levelno
                     >= wrapper
@@ -852,7 +908,7 @@ impl PyLogger {
 
             if dispatch_global {
                 let global_py_handlers: Vec<Py<PyAny>> = {
-                    let lock = GLOBAL_PY_HANDLERS.lock().unwrap();
+                    let lock = GLOBAL_PY_HANDLERS.lock();
                     lock.iter().map(|e| e.obj.clone_ref(py)).collect()
                 };
                 for handler in global_py_handlers.iter() {
@@ -892,44 +948,50 @@ impl PyLogger {
 
     #[getter]
     fn disabled(&self) -> PyResult<bool> {
-        Ok(false)
+        Ok(self.fast_logger.is_disabled())
+    }
+
+    #[setter]
+    fn set_disabled(&self, value: bool) -> PyResult<()> {
+        self.fast_logger.set_disabled(value);
+        Ok(())
     }
 
     #[getter]
     fn propagate(&self) -> PyResult<bool> {
-        let propagate = self.propagate.lock().unwrap();
+        let propagate = self.propagate.lock();
         Ok(*propagate)
     }
 
     #[setter]
     fn set_propagate(&self, value: bool) -> PyResult<()> {
-        let mut propagate = self.propagate.lock().unwrap();
+        let mut propagate = self.propagate.lock();
         *propagate = value;
         Ok(())
     }
 
     #[getter]
     fn parent(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
-        let parent_lock = self.parent.lock().unwrap();
+        let parent_lock = self.parent.lock();
         Ok(parent_lock.as_ref().map(|p| p.clone_ref(py)))
     }
 
     #[setter]
     fn set_parent(&self, value: Option<Py<PyAny>>) -> PyResult<()> {
-        let mut parent = self.parent.lock().unwrap();
+        let mut parent = self.parent.lock();
         *parent = value;
         Ok(())
     }
 
     #[getter]
     fn manager(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
-        let manager_lock = self.manager.lock().unwrap();
+        let manager_lock = self.manager.lock();
         Ok(manager_lock.as_ref().map(|m| m.clone_ref(py)))
     }
 
     #[setter]
     fn set_manager(&self, value: Option<Py<PyAny>>) -> PyResult<()> {
-        let mut manager = self.manager.lock().unwrap();
+        let mut manager = self.manager.lock();
         *manager = value;
         Ok(())
     }
@@ -939,24 +1001,39 @@ impl PyLogger {
         crate::globals::get_logger(py, Some("root"), None)
     }
 
-    fn filter(&self, record: Py<PyAny>) -> PyResult<bool> {
-        Python::attach(|py| {
-            let record_bound = record.bind(py);
-            let rust_record = record_bound.extract::<LogRecord>()?;
-            let inner_logger = self.inner.lock().unwrap();
+    fn filter(&self, py: Python, record: Py<PyAny>) -> PyResult<bool> {
+        let filters: Vec<Py<PyAny>> = {
+            let lock = self.filters.lock();
+            lock.iter().map(|f| f.clone_ref(py)).collect()
+        };
+        for filter_obj in filters.iter() {
+            let filter_bound = filter_obj.bind(py);
+            let res = if let Ok(filter_method) = filter_bound.getattr("filter") {
+                filter_method.call1((record.clone_ref(py),))?
+            } else if filter_bound.is_callable() {
+                filter_bound.call1((record.clone_ref(py),))?
+            } else {
+                continue;
+            };
+            if !res.is_truthy()? {
+                return Ok(false);
+            }
+        }
+        if let Ok(rust_record) = record.bind(py).extract::<LogRecord>() {
+            let inner_logger = self.inner.lock();
             for filter in &inner_logger.filters {
                 if !filter.filter(&rust_record) {
                     return Ok(false);
                 }
             }
-            Ok(true)
-        })
+        }
+        Ok(true)
     }
 
     fn setLevel(&self, py: Python, level: &Bound<PyAny>) -> PyResult<()> {
         let level = check_level(py, level)?;
         self.fast_logger.set_level(level);
-        self.inner.lock().unwrap().set_level(level);
+        self.inner.lock().set_level(level);
         crate::fast_logger::propagate_all_effective_levels();
         Ok(())
     }
@@ -990,19 +1067,17 @@ impl PyLogger {
     /// Add a filter to this logger.
     /// The filter can be:
     /// - An object with a `filter(record)` method that returns True/False
-    /// - A callable that takes a record dict and returns True/False
-    ///
-    /// The record dict has keys: name, levelno, levelname, msg, pathname, lineno, func_name
-    /// Filters can modify record['msg'] to transform the log message.
+    /// - A callable that takes a LogRecord (supporting both attribute and dict access)
+    ///   and returns True/False
     fn addFilter(&self, py: Python, filter_obj: Py<PyAny>) -> PyResult<()> {
-        let mut filters = self.filters.lock().unwrap();
+        let mut filters = self.filters.lock();
         filters.push(filter_obj.clone_ref(py));
         Ok(())
     }
 
     /// Remove a filter from this logger.
     fn removeFilter(&self, py: Python, filter_obj: &Bound<PyAny>) -> PyResult<()> {
-        let mut filters = self.filters.lock().unwrap();
+        let mut filters = self.filters.lock();
         filters.retain(|f| !f.bind(py).is(filter_obj));
         Ok(())
     }
@@ -1015,25 +1090,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(10) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            10,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, false);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, false);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        self.log_inner(py, 10, msg, args, kwargs, false)
     }
 
     #[pyo3(signature = (msg, *args, **kwargs))]
@@ -1044,25 +1101,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(20) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            20,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, false);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, false);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        self.log_inner(py, 20, msg, args, kwargs, false)
     }
 
     #[pyo3(signature = (msg, *args, **kwargs))]
@@ -1073,25 +1112,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(30) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            30,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, false);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, false);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        self.log_inner(py, 30, msg, args, kwargs, false)
     }
 
     #[pyo3(signature = (msg, *args, **kwargs))]
@@ -1102,25 +1123,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(40) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            40,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, false);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, false);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        self.log_inner(py, 40, msg, args, kwargs, false)
     }
 
     #[pyo3(signature = (msg, *args, **kwargs))]
@@ -1131,25 +1134,7 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(50) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            50,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, false);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, false);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        self.log_inner(py, 50, msg, args, kwargs, false)
     }
 
     #[pyo3(signature = (msg, *args, **kwargs))]
@@ -1160,56 +1145,20 @@ impl PyLogger {
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        if !self.fast_logger.is_enabled_for(40) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            40,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, true);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, true);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        self.log_inner(py, 40, msg, args, kwargs, true)
     }
 
     #[pyo3(signature = (level, msg, *args, **kwargs))]
     fn log(
         &self,
         py: Python,
-        level: i64,
+        level: &Bound<PyAny>,
         msg: Py<PyAny>,
         args: &Bound<PyAny>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<()> {
-        let log_level = level;
-        if !self.fast_logger.is_enabled_for(log_level) {
-            return Ok(());
-        }
-        let extra_fields = self.extract_extra_fields(kwargs);
-        let msg_str = coerce_msg_to_string(msg.bind(py))?;
-        let serialized_args = self.serialize_args(py, args);
-        let mut record = create_log_record_with_extra(
-            self.fast_logger.name.to_string(),
-            log_level,
-            msg_str,
-            extra_fields,
-        );
-        PyLogger::populate_stack_info(py, &mut record, kwargs)?;
-        PyLogger::populate_caller_info(py, &mut record);
-        record.args = serialized_args;
-        record.exc_text = self.extract_exc_info_text(py, kwargs, false);
-        let exc_info_py = self.extract_exc_info_raw(py, kwargs, false);
-        self.dispatch(py, record, exc_info_py);
-        Ok(())
+        let log_level = check_level(py, level)?;
+        self.log_inner(py, log_level, msg, args, kwargs, false)
     }
 
     #[pyo3(signature = (name, level, fn_, lno, msg, args, exc_info=None))]
@@ -1248,7 +1197,7 @@ impl PyLogger {
     fn handle(&self, record: Py<PyAny>) -> PyResult<()> {
         Python::attach(|py| {
             let handlers: Vec<Py<PyAny>> = {
-                let lock = GLOBAL_PY_HANDLERS.lock().unwrap();
+                let lock = GLOBAL_PY_HANDLERS.lock();
                 lock.iter().map(|e| e.obj.clone_ref(py)).collect()
             };
             for handler in handlers.iter() {
@@ -1264,11 +1213,12 @@ impl PyLogger {
 
     #[pyo3(signature = (suffix))]
     fn getChild(slf: PyRef<Self>, py: Python, suffix: &str) -> PyResult<PyLogger> {
-        let logger_name = if slf.fast_logger.name.is_empty() {
-            suffix.to_string()
-        } else {
-            format!("{}.{}", slf.fast_logger.name, suffix)
-        };
+        let logger_name =
+            if slf.fast_logger.name.is_empty() || slf.fast_logger.name.as_ref() == "root" {
+                suffix.to_string()
+            } else {
+                format!("{}.{}", slf.fast_logger.name, suffix)
+            };
         crate::globals::get_logger(py, Some(&logger_name), None)
     }
 
