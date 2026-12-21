@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>LogXide — 4:5 X Video</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 1080px;
+      height: 1350px;
+      overflow: hidden;
+      background: #EFECE5;
+      font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #141413;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #root {
+      position: relative;
+      width: 1080px;
+      height: 1350px;
+      background: linear-gradient(180deg, #F4F1EA 0%, #E5E0D6 100%);
+      overflow: hidden;
+    }
+
+    /* Ultra-clean bottom 6px hairline progress bar (no text chrome) */
+    .prog-rail {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 8px;
+      background: rgba(20, 20, 19, 0.1);
+      z-index: 40;
+    }
+
+    .prog-fill {
+      width: 100%;
+      height: 100%;
+      background: #C94218;
+      transform-origin: left center;
+      transform: scaleX(0);
+    }
+
+    /* Full-canvas centered stage */
+    .scene {
+      position: absolute;
+      inset: 72px 64px 72px 64px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      z-index: 10;
+    }
+
+    /* ================= SCENE 1: 1-LINE SWAP ================= */
+    #scene1 {
+      gap: 44px;
+    }
+
+    .s1-title {
+      font-size: 104px;
+      font-weight: 700;
+      line-height: 0.96;
+      letter-spacing: -0.05em;
+      color: #141413;
+    }
+
+    .s1-title span {
+      color: #C94218;
+    }
+
+    .code-card {
+      background: #121417;
+      border-radius: 24px;
+      border: 3px solid #2A2926;
+      box-shadow: 0 28px 64px rgba(20, 20, 19, 0.22), inset 0 2px 14px rgba(0, 0, 0, 0.65);
+      padding: 40px 42px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .dots {
+      display: flex;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+
+    .dots i {
+      display: block;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+    }
+
+    .dr { background: #EF4444; }
+    .dy { background: #F59E0B; }
+    .dg { background: #22C55E; }
+
+    .code-ln {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 32px;
+      line-height: 1.5;
+      white-space: nowrap;
+    }
+
+    .ln-del {
+      background: rgba(239, 68, 68, 0.2);
+      color: #FFB4A0;
+      padding: 12px 20px;
+      border-radius: 12px;
+      text-decoration: line-through;
+    }
+
+    .ln-add {
+      background: rgba(34, 197, 94, 0.2);
+      color: #86EFAC;
+      border-left: 6px solid #22C55E;
+      padding: 12px 20px;
+      border-radius: 0 12px 12px 0;
+      font-weight: 700;
+      opacity: 0;
+    }
+
+    .ln-use {
+      color: #E5E2DA;
+      padding: 8px 10px 0 10px;
+    }
+
+    .ln-use b {
+      color: #FDBA74;
+      font-weight: 600;
+    }
+
+    .s1-sub {
+      font-size: 38px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #2B2A27;
+      opacity: 0;
+    }
+
+    .s1-sub span {
+      color: #B93A14;
+    }
+
+    /* ================= SCENE 2: SPEED RACE ================= */
+    #scene2 {
+      gap: 40px;
+      opacity: 0;
+    }
+
+    .s2-title {
+      font-size: 92px;
+      font-weight: 700;
+      line-height: 0.96;
+      letter-spacing: -0.05em;
+      color: #141413;
+    }
+
+    .s2-title span {
+      color: #C94218;
+    }
+
+    .race-box {
+      background: #121417;
+      border-radius: 24px;
+      border: 3px solid #2A2926;
+      box-shadow: 0 28px 64px rgba(20, 20, 19, 0.22);
+      padding: 44px 42px;
+      display: flex;
+      flex-direction: column;
+      gap: 38px;
+    }
+
+    .race-row {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      opacity: 0;
+    }
+
+    .race-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+
+    .race-name {
+      font-size: 34px;
+      font-weight: 700;
+      color: #F5F2EB;
+      letter-spacing: -0.02em;
+    }
+
+    .race-val {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 46px;
+      font-weight: 700;
+      opacity: 0;
+    }
+
+    .rv-1 { color: #FB8A5E; }
+    .rv-2 { color: #FDE047; }
+    .rv-3 { color: #7DD3FC; }
+
+    .bar-pair {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .bar-bg {
+      height: 36px;
+      background: #1E2127;
+      border-radius: 8px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .bar-std {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 9%;
+      background: #64748B;
+      border-radius: 8px;
+      z-index: 2;
+    }
+
+    .bar-rust {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      border-radius: 8px;
+      transform-origin: left center;
+      transform: scaleX(0);
+      z-index: 1;
+    }
+
+    .br-1 {
+      width: 76%;
+      background: repeating-linear-gradient(90deg, #E25326 0px, #E25326 22px, #121417 22px, #121417 26px);
+    }
+
+    .br-2 {
+      width: 96%;
+      background: repeating-linear-gradient(90deg, #FACC15 0px, #FACC15 22px, #121417 22px, #121417 26px);
+    }
+
+    .br-3 {
+      width: 62%;
+      background: repeating-linear-gradient(90deg, #38BDF8 0px, #38BDF8 22px, #121417 22px, #121417 26px);
+    }
+
+    .s2-legend {
+      display: flex;
+      justify-content: space-between;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 28px;
+      font-weight: 600;
+      color: #36342F;
+      opacity: 0;
+    }
+
+    /* ================= SCENE 3: BATTERIES INCLUDED ================= */
+    #scene3 {
+      gap: 40px;
+      opacity: 0;
+    }
+
+    .s3-title {
+      font-size: 92px;
+      font-weight: 700;
+      line-height: 0.96;
+      letter-spacing: -0.05em;
+      color: #141413;
+    }
+
+    .s3-title span {
+      color: #C94218;
+    }
+
+    .grid-2x2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+    }
+
+    .tile {
+      border-radius: 22px;
+      padding: 40px 34px;
+      min-height: 290px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      opacity: 0;
+    }
+
+    .tile-rust {
+      background: #B93A14;
+      border: 3px solid #8F2B0D;
+      border-bottom: 10px solid #6E2008;
+      color: #FFFFFF;
+    }
+
+    .tile-dark {
+      background: #121417;
+      border: 3px solid #2A2926;
+      border-bottom: 10px solid #08090B;
+      color: #F5F2EB;
+    }
+
+    .tile-light {
+      background: #FAF8F3;
+      border: 3px solid #B8B2A6;
+      border-bottom: 10px solid #969083;
+      color: #141413;
+    }
+
+    .t-head {
+      font-size: 46px;
+      font-weight: 700;
+      line-height: 1.05;
+      letter-spacing: -0.03em;
+    }
+
+    .t-sub {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 28px;
+      line-height: 1.35;
+      font-weight: 500;
+    }
+
+    .tile-rust .t-sub  { color: #FFE8E0; }
+    .tile-dark .t-sub  { color: #CBD5E1; }
+    .tile-light .t-sub { color: #36342F; }
+
+    /* ================= SCENE 4: CLEAN CTA ================= */
+    #scene4 {
+      align-items: center;
+      text-align: center;
+      gap: 44px;
+      opacity: 0;
+    }
+
+    .s4-logo {
+      font-size: 164px;
+      font-weight: 700;
+      line-height: 0.92;
+      letter-spacing: -0.06em;
+      color: #141413;
+    }
+
+    .s4-logo span {
+      color: #C94218;
+    }
+
+    .s4-cmd {
+      display: inline-flex;
+      align-items: center;
+      gap: 18px;
+      background: #121417;
+      color: #F5F2EB;
+      border: 3px solid #2A2926;
+      border-bottom: 10px solid #08090B;
+      border-radius: 20px;
+      padding: 32px 54px;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 44px;
+      font-weight: 700;
+      box-shadow: 0 26px 56px rgba(20, 20, 19, 0.25);
+    }
+
+    .s4-cmd .pr {
+      color: #FB8A5E;
+    }
+
+    .s4-cur {
+      display: inline-block;
+      width: 20px;
+      height: 44px;
+      background: #FB8A5E;
+      vertical-align: middle;
+    }
+
+    .s4-url {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 32px;
+      font-weight: 600;
+      color: #2B2A27;
+    }
+  </style>
+</head>
+<body>
+  <div id="root" data-composition-id="root" data-width="1080" data-height="1350" data-duration="15" data-fps="30">
+
+    <!-- SCENE 1: INSTANT HOOK (0.0s - 3.8s) -->
+    <section class="scene" id="scene1">
+      <h1 class="s1-title" id="s1Title">Python logging,<br/><span>up to 17× faster.</span></h1>
+
+      <div class="code-card" id="s1Card">
+        <div class="dots"><i class="dr"></i><i class="dy"></i><i class="dg"></i></div>
+        <div class="code-ln ln-del">- import logging</div>
+        <div class="code-ln ln-add" id="s1Add">+ from logxide import logging</div>
+        <div class="code-ln ln-use">logger.info(<b>"Hello, %s!"</b>, user)</div>
+      </div>
+
+      <div class="s1-sub" id="s1Sub">Change one line. <span>Powered by Rust.</span></div>
+    </section>
+
+    <!-- SCENE 2: INTUITIVE SPEED RACE (3.8s - 8.4s) -->
+    <section class="scene" id="scene2">
+      <h2 class="s2-title">Same code.<br/><span>Rust speed.</span></h2>
+
+      <div class="race-box">
+        <div class="race-row" id="r1">
+          <div class="race-top">
+            <div class="race-name">File logging</div>
+            <div class="race-val rv-1" id="v1">10–13×</div>
+          </div>
+          <div class="bar-bg"><div class="bar-std"></div><div class="bar-rust br-1" id="b1"></div></div>
+        </div>
+
+        <div class="race-row" id="r2">
+          <div class="race-top">
+            <div class="race-name">Rotating file</div>
+            <div class="race-val rv-2" id="v2">14–17×</div>
+          </div>
+          <div class="bar-bg"><div class="bar-std"></div><div class="bar-rust br-2" id="b2"></div></div>
+        </div>
+
+        <div class="race-row" id="r3">
+          <div class="race-top">
+            <div class="race-name">%-formatting</div>
+            <div class="race-val rv-3" id="v3">9–10×</div>
+          </div>
+          <div class="bar-bg"><div class="bar-std"></div><div class="bar-rust br-3" id="b3"></div></div>
+        </div>
+      </div>
+
+      <div class="s2-legend" id="s2Leg">
+        <span>■ gray = stdlib (1×)</span>
+        <span>v0.4.0 GitHub Actions CI</span>
+      </div>
+    </section>
+
+    <!-- SCENE 3: BATTERIES INCLUDED (8.4s - 12.2s) -->
+    <section class="scene" id="scene3">
+      <h2 class="s3-title">Built for<br/><span>production.</span></h2>
+
+      <div class="grid-2x2">
+        <div class="tile tile-rust" id="t1">
+          <div class="t-head">Python 3.15t</div>
+          <div class="t-sub">No-GIL ready</div>
+        </div>
+
+        <div class="tile tile-dark" id="t2">
+          <div class="t-head">Sentry</div>
+          <div class="t-sub">Auto-detected</div>
+        </div>
+
+        <div class="tile tile-dark" id="t3">
+          <div class="t-head">OTLP</div>
+          <div class="t-sub">Native Rust HTTP</div>
+        </div>
+
+        <div class="tile tile-light" id="t4">
+          <div class="t-head">Zero Deps</div>
+          <div class="t-sub">Flask · Django · FastAPI</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 4: CLEAN CTA (12.2s - 15.0s) -->
+    <section class="scene" id="scene4">
+      <div class="s4-logo">LOG<span>XIDE</span></div>
+      <div class="s4-cmd">
+        <span class="pr">$</span>
+        <span>pip install logxide</span>
+        <span class="s4-cur" id="s4Cur"></span>
+      </div>
+      <div class="s4-url">github.com/Indosaram/logxide</div>
+    </section>
+
+    <div class="prog-rail"><div class="prog-fill" id="progFill"></div></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"></script>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    tl.to("#progFill", { scaleX: 1, duration: 15.0, ease: "none" }, 0);
+
+    // SCENE 1 (0.0s - 3.8s) — Frame 0 shows headline + code card immediately for crisp X thumbnail
+    tl.fromTo("#s1Add",   { opacity: 0, x: -18 }, { opacity: 1, x: 0, duration: 0.4, ease: "power2.out" }, 0.45);
+    tl.fromTo("#s1Sub",   { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.35, ease: "power3.out" }, 0.8);
+    tl.to("#scene1",      { opacity: 0, y: -30, duration: 0.32, ease: "power2.in" }, 3.48);
+
+    // SCENE 2 (3.8s - 8.4s)
+    tl.fromTo("#scene2", { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: 0.35, ease: "power3.out" }, 3.8);
+    tl.fromTo("#r1", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.3 }, 3.95);
+    tl.fromTo("#r2", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.3 }, 4.12);
+    tl.fromTo("#r3", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.3 }, 4.29);
+    tl.to("#s2Leg",  { opacity: 1, duration: 0.3 }, 4.4);
+
+    tl.to("#b1", { scaleX: 1, duration: 0.85, ease: "power4.out" }, 4.25);
+    tl.to("#b2", { scaleX: 1, duration: 0.95, ease: "power4.out" }, 4.42);
+    tl.to("#b3", { scaleX: 1, duration: 0.8,  ease: "power4.out" }, 4.59);
+
+    tl.fromTo("#v1", { opacity: 0, x: -10 }, { opacity: 1, x: 0, duration: 0.28 }, 4.85);
+    tl.fromTo("#v2", { opacity: 0, x: -10 }, { opacity: 1, x: 0, duration: 0.28 }, 5.05);
+    tl.fromTo("#v3", { opacity: 0, x: -10 }, { opacity: 1, x: 0, duration: 0.28 }, 5.22);
+    tl.to("#scene2", { opacity: 0, y: -28, duration: 0.32, ease: "power2.in" }, 8.08);
+
+    // SCENE 3 (8.4s - 12.2s)
+    tl.fromTo("#scene3", { opacity: 0, y: 22 }, { opacity: 1, y: 0, duration: 0.35, ease: "power3.out" }, 8.4);
+    tl.fromTo("#t1", { opacity: 0, y: 22 }, { opacity: 1, y: 0, duration: 0.32, ease: "power3.out" }, 8.5);
+    tl.fromTo("#t2", { opacity: 0, y: 22 }, { opacity: 1, y: 0, duration: 0.32, ease: "power3.out" }, 8.64);
+    tl.fromTo("#t3", { opacity: 0, y: 22 }, { opacity: 1, y: 0, duration: 0.32, ease: "power3.out" }, 8.78);
+    tl.fromTo("#t4", { opacity: 0, y: 22 }, { opacity: 1, y: 0, duration: 0.32, ease: "power3.out" }, 8.92);
+    tl.to("#scene3", { opacity: 0, y: -26, duration: 0.32, ease: "power2.in" }, 11.88);
+
+    // SCENE 4 (12.2s - 15.0s)
+    tl.fromTo("#scene4", { opacity: 0, scale: 0.96 }, { opacity: 1, scale: 1, duration: 0.38, ease: "power3.out" }, 12.2);
+    tl.set("#s4Cur", { opacity: 0 }, 13.0);
+    tl.set("#s4Cur", { opacity: 1 }, 13.5);
+    tl.set("#s4Cur", { opacity: 0 }, 14.0);
+    tl.set("#s4Cur", { opacity: 1 }, 14.5);
+
+    window.__timelines = window.__timelines || {};
+    window.__timelines["root"] = tl;
+  </script>
+</body>
+</html>

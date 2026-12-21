@@ -4,11 +4,28 @@ This document provides comprehensive performance analysis of LogXide compared to
 
 ## Test Environment
 
-- **Platform**: macOS ARM64 (Apple Silicon)
-- **Python**: 3.12.11 / 3.14.2
-- **Test Methodology**: Multiple runs (3 iterations) with averages, garbage collection between tests
-- **Libraries Tested**: LogXide, Picologging, Structlog
-- **Test Date**: December 30, 2024 (external), March 19, 2026 (internal), June 12, 2026 (optimization pass vs v0.1.19)
+- **Latest Public CI (`v0.4.0`)**: GitHub Actions `ubuntu-latest` (Ubuntu 26.04 x86_64), Python **3.12.16 / 3.14.11 / 3.15.3**, release build (`maturin develop --release`), clean env without `sentry-sdk` ([workflow run `#50742513764`](https://github.com/Indosaram/logxide/actions/runs/50742513764), **December 21, 2026**)
+- **Historical Local Reference (`v0.2–v0.3`)**: macOS ARM64 (Apple Silicon M4 Max), Python 3.12.11 / 3.14.2
+
+## Latest `v0.4.0` Public CI Benchmarks (2026-12-21)
+
+Reproducible weekly/manual run via `.github/workflows/benchmark.yml` on `main` (`0293748`, `logxide 0.4.0`, including the pure-Rust GIL-free `%`-args fast path). Every row below is subprocess-isolated and sink-verified (`OK`).
+
+### Benchmark A — Native `FileHandler` vs stdlib (`benchmark/perf_vs_stdlib.py`, 50,000 records)
+
+| Scenario | Python 3.12 | Python 3.14 | Python 3.15 |
+| :-- | --: | --: | --: |
+| `simple` | **11.80×** (1,207,783 vs 102,373 rec/s) | **13.58×** (1,025,854 vs 75,566 rec/s) | **11.94×** (1,257,477 vs 105,337 rec/s) |
+| `structured` | **9.60×** (957,405 vs 99,728 rec/s) | **9.46×** (712,746 vs 75,322 rec/s) | **9.52×** (1,007,888 vs 105,843 rec/s) |
+| `%`-args | **9.01×** (903,843 vs 100,286 rec/s) | **10.24×** (763,303 vs 74,528 rec/s) | **8.87×** (924,697 vs 104,205 rec/s) |
+
+### Benchmark B — Durable Sink Comparison (`benchmark/basic_handlers_benchmark.py -n 20000`, 20,200 / 20,200 sink-verified)
+
+| Sink | Python 3.12 | Python 3.14 | Python 3.15 |
+| :-- | --: | --: | --: |
+| `FILE` (sync) | **11.98×** (1,088,253 vs 90,835 rec/s) | **12.40×** (851,831 vs 68,677 rec/s) | **10.44×** (1,044,942 vs 100,084 rec/s) |
+| `ROTATING` (sync) | **14.85×** (968,310 vs 65,186 rec/s) | **17.66×** (794,114 vs 44,961 rec/s) | **14.29×** (995,677 vs 69,680 rec/s) |
+| `STREAM` (async) | **9.01×** (828,562 vs 91,950 rec/s) | **3.52×** (243,008 vs 68,983 rec/s) | **2.68×** (264,935 vs 98,945 rec/s) |
 
 ## Optimization Pass Measured June 12, 2026
 
