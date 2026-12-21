@@ -183,6 +183,9 @@ from .logger_wrapper import (
 from .logger_wrapper import (
     getLogger as getLogger,
 )
+from .logger_wrapper import (
+    reset_basic_config as _reset_basic_config,
+)
 from .module_system import (
     _install as _install,
 )
@@ -193,7 +196,12 @@ from .module_system import (
     uninstall as uninstall,
 )
 
-clear_handlers = logxide.logging.clear_handlers
+
+def clear_handlers() -> None:
+    """Remove all global handlers and reset basicConfig state."""
+    logxide.logging.clear_handlers()
+    _reset_basic_config()
+
 
 flush = logxide.logging.flush
 set_thread_name = logxide.logging.set_thread_name

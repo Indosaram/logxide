@@ -11,8 +11,15 @@ import warnings
 _getframe = _sys._getframe
 
 
-def _get_caller_info():
+def _get_caller_info(stacklevel=1):
+    # Frame 0 is _get_caller_info, frame 1 is the direct Python caller of the Rust
+    # logging method (stacklevel=1). Walk upward for stacklevel > 1.
+    depth = max(1, int(stacklevel))
     f = _getframe(1)
+    for _ in range(depth - 1):
+        if f.f_back is None:
+            break
+        f = f.f_back
     co = f.f_code
     return (co.co_filename, co.co_name, f.f_lineno)
 

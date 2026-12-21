@@ -248,7 +248,9 @@ class Handler:
 
 
 def getLevelName(level):
-    return _level_to_name.get(level, f"Level {level}")
+    from .compat_functions import getLevelName as _get_level_name
+
+    return _get_level_name(level)
 
 
 class StreamHandler(Handler):

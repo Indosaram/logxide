@@ -269,6 +269,7 @@ def _patch_logger(logger):
     logger._logxide_pylogger = target
     target.setLevel(logger.level)
     target.propagate = logger.propagate
+    target.disabled = bool(logger.disabled)
     for handler in logger.handlers:
         target.addHandler(handler)
     for filter_obj in logger.filters:
@@ -341,8 +342,11 @@ def _install(sentry=None):
     def setattr_logger(logger, name, value):
         _saved_class_methods["__setattr__"](logger, name, value)
         target = logger.__dict__.get("_logxide_pylogger")
-        if target is not None and name == "propagate":
-            target.propagate = value
+        if target is not None:
+            if name == "propagate":
+                target.propagate = value
+            elif name == "disabled":
+                target.disabled = bool(value)
 
     def forward_log(
         logger,
@@ -410,3 +414,6 @@ def uninstall():
     sys.modules["logging"] = _std_logging
     sys.modules["logging.handlers"] = _std_logging.handlers
     _saved_module = None
+    from .logger_wrapper import reset_basic_config
+
+    reset_basic_config()

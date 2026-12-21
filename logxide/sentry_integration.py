@@ -10,7 +10,7 @@ import contextlib
 import sys
 from typing import Any, Literal, cast
 
-from .compat_handlers import CRITICAL, ERROR, WARNING, Handler
+from .compat_handlers import CRITICAL, ERROR, INFO, WARNING, Handler
 
 
 def _is_sentry_configured(sentry_sdk: Any) -> bool:
@@ -100,7 +100,7 @@ class SentryHandler(Handler):
                 self._send_sentry_event(
                     record, level_no, level_name, message, logger_name
                 )
-            elif self.with_breadcrumbs and level_no >= WARNING:
+            elif self.with_breadcrumbs and level_no >= INFO:
                 # Add as breadcrumb for context
                 self._add_breadcrumb(record, level_name, message, logger_name)
 

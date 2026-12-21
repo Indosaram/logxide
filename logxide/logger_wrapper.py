@@ -32,29 +32,36 @@ _current_config = {"level": None, "format": None, "datefmt": None}
 _basic_config_called = False
 
 
+def reset_basic_config():
+    """Reset the basicConfig guard so subsequent basicConfig() calls take effect."""
+    global _basic_config_called
+    _basic_config_called = False
+
+
 def basicConfig(**kwargs):
     """
     Basic configuration for the logging system.
 
     Supported parameters:
-    - level: Set the effective level for the root logger
-    - format: Format string for log messages (not implemented in Rust handlers)
-    - datefmt: Date format string (not implemented in Rust handlers)
-    - stream: Stream to write log output to (sys.stdout or sys.stderr supported)
+    - level: Set the effective level for the root logger (int or string like "INFO")
+    - format: Format string for log messages
+    - datefmt: Date format string
+    - style: Format style ('%', '{', or '$')
+    - stream: Output stream (sys.stdout, sys.stderr, or any file-like object)
     - filename: Log to a file instead of a stream
+    - filemode: File mode when filename is specified (default: 'a')
+    - encoding: File encoding when filename is specified
+    - handlers: Iterable of pre-configured handlers to attach to the root logger
     - force: If True, remove any existing handlers and reconfigure (default: False)
 
-    Note: LogXide uses Rust native handlers for performance. All handler
-    configuration is done through this function. Direct handler registration
-    via addHandler() is not supported.
-
-    Like Python's standard logging, basicConfig() will do nothing if the root
-    logger already has handlers configured, unless force=True is specified.
+    Like Python's standard logging, basicConfig() will do nothing if already
+    configured, unless force=True is specified.
     """
     import sys
 
-    # Import logxide at the top of the function
     from . import logxide as logxide_module
+    from .compat_handlers import Formatter
+    from .handlers import FileHandler, StreamHandler
 
     global _basic_config_called
 
@@ -79,33 +86,53 @@ def basicConfig(**kwargs):
     level = kwargs.get("level", 10)  # Default to DEBUG (10)
     stream = kwargs.get("stream")
     filename = kwargs.get("filename")
+    filemode = kwargs.get("filemode", "a")
+    encoding = kwargs.get("encoding")
+    handlers = kwargs.get("handlers")
 
     # Get format parameters
     fmt = kwargs.get("format")
     datefmt = kwargs.get("datefmt")
+    style = kwargs.get("style", "%")
 
-    # Register appropriate Rust native handler
-    if filename:
-        # File handler
-        logxide_module.logging.register_file_handler(filename, level, fmt, datefmt)
+    root_logger = getLogger()
+
+    if handlers is not None:
+        if stream is not None or filename is not None:
+            raise ValueError(
+                "'stream' or 'filename' should not be specified together "
+                "with 'handlers'"
+            )
+        formatter = Formatter(fmt, datefmt, style=style) if fmt else None
+        for h in handlers:
+            if formatter is not None and getattr(h, "formatter", None) is None:
+                h.setFormatter(formatter)
+            root_logger.addHandler(h)
+    elif filename:
+        if filemode == "a" and encoding is None and style == "%":
+            logxide_module.logging.register_file_handler(filename, level, fmt, datefmt)
+        else:
+            fh = FileHandler(filename, mode=filemode, encoding=encoding)
+            fh.setLevel(level)
+            if fmt is not None:
+                fh.setFormatter(Formatter(fmt, datefmt, style=style))
+            root_logger.addHandler(fh)
     else:
-        # Stream handler (stdout, stderr, or Python object like StringIO)
-        if stream is None:
-            # Default to stderr
+        if stream is None and style == "%":
             logxide_module.logging.register_stream_handler(
                 "stderr",
                 level,
                 fmt,
                 datefmt,
             )
-        elif stream is sys.stdout:
+        elif stream is sys.stdout and style == "%":
             logxide_module.logging.register_stream_handler(
                 "stdout",
                 level,
                 fmt,
                 datefmt,
             )
-        elif stream is sys.stderr:
+        elif stream is sys.stderr and style == "%":
             logxide_module.logging.register_stream_handler(
                 "stderr",
                 level,
@@ -113,12 +140,14 @@ def basicConfig(**kwargs):
                 datefmt,
             )
         else:
-            # Python file-like object (StringIO, file, etc.)
-            # Pass the Python object directly to Rust
-            logxide_module.logging.register_stream_handler(stream, level, fmt, datefmt)
+            # Python file-like object (e.g., io.StringIO) or non-% format style
+            sh = StreamHandler(stream)
+            sh.setLevel(level)
+            if fmt is not None:
+                sh.setFormatter(Formatter(fmt, datefmt, style=style))
+            root_logger.addHandler(sh)
 
     # Set root logger level
-    root_logger = getLogger()
     if hasattr(root_logger, "setLevel"):
         root_logger.setLevel(level)
 

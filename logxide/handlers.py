@@ -155,6 +155,8 @@ def _prepare_record_for_rust(record, native=False):
     )
 
     # Populate other metadata fields
+    rust_record.filename = getattr(record, "filename", "") or ""
+    rust_record.module = getattr(record, "module", "") or ""
     rust_record.created = getattr(record, "created", 0.0)
     rust_record.msecs = getattr(record, "msecs", 0.0)
     rust_record.relative_created = getattr(record, "relativeCreated", 0.0)
@@ -383,6 +385,24 @@ class StreamHandler(logging.StreamHandler):
         self._error_callback = callback
         if self._inner is not None:
             self._inner.setErrorCallback(callback)
+
+    def flush(self):
+        """Flush the stream handler (drains async Rust worker when native)."""
+        if self._inner is not None and self._native:
+            self._inner.flush()
+        super().flush()
+
+    def close(self):
+        """Flush and shut down the native worker thread if present."""
+        if self._inner is not None:
+            self._inner.shutdown()
+        super().close()
+
+    def get_metrics(self):
+        """Return metrics dictionary from the native Rust StreamHandler."""
+        if self._inner is not None:
+            return self._inner.get_metrics()
+        return {"emitted": 0, "queue_dropped": 0}
 
 
 class RotatingFileHandler(logging.handlers.RotatingFileHandler):
