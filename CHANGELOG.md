@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
+### Fixed
+- **GIL deadlock & registry lock contention in `removeHandler()` (#13, #14).** `PyLogger::removeHandler()` and `remove_handler_from_registry()` now unlink matching handlers, release all registry mutexes while attached to Python, and detach from Python (`py.detach`) while calling `Handler::shutdown()` (borrowing `&removed_arcs` so `Arc` drops occur after re-attaching). Previously, an unreachable `HTTPHandler` or `OTLPHandler` whose worker thread reported final delivery failures via `Python::attach` (or ran alongside `gc.collect()`) could deadlock permanently.
+- **`clear_handlers()` registry unlink ordering (#14).** Unlinks `HANDLERS`, `GLOBAL_RUST_WRAPPERS`, and `GLOBAL_PY_HANDLERS` prior to detached `shutdown()`, preventing concurrent loggers from stalling during network teardown.
+
+### Security
+- Bumped `serde_json` to `1.0.157` to resolve RustSec advisories.
+
 ## [0.4.1] - 2026-12-21
 
 ### Fixed
