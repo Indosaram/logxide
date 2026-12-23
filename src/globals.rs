@@ -505,9 +505,11 @@ pub fn add_handler_to_registry(
 }
 
 /// Remove a handler by identity. Rust entries match by `_inner` Arc pointer OR by stored
-/// wrapper identity. Structured/async entries have their worker shut down. Foreign Python
-/// handler removal recomputes CALLER_INFO_REQUIRED.
+/// wrapper identity. Structured/async entries have their worker shut down after releasing
+/// all registry locks and detaching from Python. Foreign Python handler removal recomputes
+/// CALLER_INFO_REQUIRED.
 pub fn remove_handler_from_registry(
+    py: Python,
     handler: &Bound<PyAny>,
     logger_name: &str,
     rust_dispatch: &Mutex<Vec<RustEntry>>,
@@ -519,6 +521,7 @@ pub fn remove_handler_from_registry(
     let inner = handler.getattr("_inner").ok();
     let arc = extract_rust_arc(handler).or_else(|| inner.as_ref().and_then(extract_rust_arc));
     let arc_identity = arc.as_ref().map(arc_id);
+    let mut removed_arcs: Vec<Arc<dyn Handler + Send + Sync>> = Vec::new();
 
     if is_root {
         let mut removed_ids: Vec<HandlerId> = Vec::new();
@@ -527,8 +530,10 @@ pub fn remove_handler_from_registry(
             let mut kept: Vec<Arc<dyn Handler + Send + Sync>> = Vec::new();
             for h in current.iter() {
                 if arc_id(h) == aid {
-                    h.shutdown();
-                    removed_ids.push(aid);
+                    if !removed_ids.contains(&aid) {
+                        removed_ids.push(aid);
+                        removed_arcs.push(h.clone());
+                    }
                 } else {
                     kept.push(h.clone());
                 }
@@ -541,8 +546,10 @@ pub fn remove_handler_from_registry(
                     .as_ref()
                     .is_some_and(|w| w.as_ptr() as usize == py_id);
             if hit {
-                e.arc.shutdown();
-                removed_ids.push(e.id);
+                if !removed_ids.contains(&e.id) {
+                    removed_ids.push(e.id);
+                    removed_arcs.push(e.arc.clone());
+                }
                 false
             } else {
                 true
@@ -571,8 +578,10 @@ pub fn remove_handler_from_registry(
                     .as_ref()
                     .is_some_and(|w| w.as_ptr() as usize == py_id);
             if hit {
-                e.arc.shutdown();
-                removed_ids.push(e.id);
+                if !removed_ids.contains(&e.id) {
+                    removed_ids.push(e.id);
+                    removed_arcs.push(e.arc.clone());
+                }
                 false
             } else {
                 true
@@ -591,6 +600,14 @@ pub fn remove_handler_from_registry(
                 false
             } else {
                 true
+            }
+        });
+    }
+
+    if !removed_arcs.is_empty() {
+        py.detach(|| {
+            for h in &removed_arcs {
+                h.shutdown();
             }
         });
     }
