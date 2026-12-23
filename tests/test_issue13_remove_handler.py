@@ -5,12 +5,12 @@ runs under ``subprocess.run(..., timeout=12)`` so any GIL or concurrent-GC
 deadlock fails fast with a traceback instead of hanging the test runner.
 """
 
-from contextlib import contextmanager
 import queue
 import subprocess
 import sys
 import textwrap
 import threading
+from contextlib import contextmanager
 
 import pytest
 
