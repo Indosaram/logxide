@@ -1077,8 +1077,9 @@ impl PyLogger {
         Ok(())
     }
 
-    fn removeHandler(&self, _py: Python, handler: &Bound<PyAny>) -> PyResult<()> {
+    fn removeHandler(&self, py: Python, handler: &Bound<PyAny>) -> PyResult<()> {
         remove_handler_from_registry(
+            py,
             handler,
             &self.fast_logger.name,
             &self.rust_dispatch,
