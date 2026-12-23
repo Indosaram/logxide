@@ -229,11 +229,6 @@ pub fn register_http_handler(
 pub fn clear_handlers(py: Python) -> PyResult<()> {
     let mut arcs: Vec<Arc<dyn Handler + Send + Sync>> = GLOBAL_LIFECYCLE.lock().drain(..).collect();
     arcs.extend(HANDLERS.load().iter().cloned());
-    py.detach(|| {
-        for arc in arcs.iter() {
-            arc.shutdown();
-        }
-    });
     HANDLERS.store(Arc::new(Vec::new()));
     GLOBAL_RUST_WRAPPERS.lock().clear();
     for entry in GLOBAL_PY_HANDLERS.lock().drain(..) {
@@ -241,6 +236,11 @@ pub fn clear_handlers(py: Python) -> PyResult<()> {
             decrement_caller_info();
         }
     }
+    py.detach(|| {
+        for arc in &arcs {
+            arc.shutdown();
+        }
+    });
     Ok(())
 }
 

@@ -336,3 +336,98 @@ def test_rust_http_handler_remove_handler():
         """,
         UNREACHABLE_HTTP_URL,
     )
+
+
+def test_concurrent_logging_not_stalled_during_remove_handler():
+    """Concurrent logging completes while removeHandler() blocks on a stalled HTTP worker."""
+    _run_isolated(
+        """
+        import faulthandler, logxide, socket, threading
+
+        accepted_event = threading.Event()
+        release_response_event = threading.Event()
+        remove_started = threading.Event()
+        remove_done = threading.Event()
+        remove_errors = []
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(4)
+        port = srv.getsockname()[1]
+
+        def serve_once():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(4)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                accepted_event.set()
+                release_response_event.wait(timeout=4)
+                try:
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\\r\\n"
+                        b"Content-Length: 0\\r\\n"
+                        b"Connection: close\\r\\n\\r\\n"
+                    )
+                except OSError:
+                    pass
+
+        server_thread = threading.Thread(target=serve_once, daemon=True)
+        server_thread.start()
+
+        try:
+            url = f"http://127.0.0.1:{port}/logs"
+            handler = logxide.HTTPHandler(url, batch_size=1)
+            logger = logxide.getLogger("issue13.concurrent.target")
+            logger.setLevel(10)
+            logger.addHandler(handler)
+
+            other_logger = logxide.getLogger("issue13.concurrent.other")
+            other_logger.setLevel(10)
+
+            logger.info("trigger stalled http request")
+            assert accepted_event.wait(timeout=4), "HTTP worker never connected to stalled socket"
+
+            def do_remove():
+                try:
+                    remove_started.set()
+                    logger.removeHandler(handler)
+                except BaseException as exc:
+                    remove_errors.append(exc)
+                finally:
+                    remove_done.set()
+
+            remover = threading.Thread(target=do_remove, daemon=True)
+            remover.start()
+            assert remove_started.wait(timeout=2)
+            # Yield briefly so remover enters removeHandler() and unlinks before blocking on socket.
+            remove_done.wait(timeout=0.1)
+
+            # Concurrent logging on both the target logger and another logger must
+            # complete while the stalled socket is still holding the HTTP worker.
+            logger.info("concurrent message on target logger")
+            other_logger.info("concurrent message on other logger")
+            assert not remove_done.is_set(), (
+                "removeHandler finished before stalled HTTP socket was released"
+            )
+
+            release_response_event.set()
+            remover.join(timeout=4)
+            assert not remover.is_alive(), "removeHandler thread did not exit after releasing socket"
+            assert not remove_errors, f"removeHandler raised: {remove_errors!r}"
+        finally:
+            release_response_event.set()
+            srv.close()
+            server_thread.join(timeout=2)
+
+        faulthandler.cancel_dump_traceback_later()
+        print("came back", flush=True)
+        """
+    )
